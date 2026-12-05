@@ -7,6 +7,7 @@ import threading
 import logging
 import sys
 import ctypes
+import struct
 import platform
 import atexit
 from ctypes import wintypes
@@ -19,6 +20,62 @@ import pystray
 from pystray import MenuItem as item
 
 APP_VERSION = "2026.11.05"
+
+# ==============================================================================
+# 0. CUSTOMTKINTER IDLE TIMER TAMING
+# CustomTkinter, pencere gizliyken bile iki sonsuz zamanlayıcı çalıştırır:
+#   - AppearanceModeTracker: 30 ms'de bir sistem temasını yoklar (~33 uyanma/sn)
+#   - ScalingTracker       : 100 ms'de bir monitör DPI'ını yoklar (~10 uyanma/sn)
+# Tema sabit 'dark' olduğu için ilki tamamen gereksiz; DPI kontrolü ise sadece
+# pencere görünürken anlamlı. Bu yama tepside beklerken CPU uyanmalarını sıfırlar.
+# ==============================================================================
+CTK_DPI_POLL_MS = 500
+
+def _tame_ctk_timers():
+    try:
+        from customtkinter.windows.widgets.appearance_mode.appearance_mode_tracker import AppearanceModeTracker
+        from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
+    except Exception:
+        return
+    try:
+        # Döngüyü yeniden zamanlamayan boş update (update_loop_running True kalır -> yeni döngü kurulmaz)
+        AppearanceModeTracker.update = classmethod(lambda cls: None)
+    except Exception:
+        pass
+    try:
+        _orig_check = ScalingTracker.check_dpi_scaling.__func__
+
+        def _gated_check(cls):
+            visible = False
+            for win in list(cls.window_widgets_dict):
+                try:
+                    if win.winfo_exists() and win.state() == "normal":
+                        visible = True
+                        break
+                except Exception:
+                    pass
+            if not visible:
+                # Görünür pencere yok -> döngüyü durdur; pencere açılınca yeniden başlatılır
+                cls.update_loop_running = False
+                return
+            _orig_check(cls)
+
+        ScalingTracker.check_dpi_scaling = classmethod(_gated_check)
+        ScalingTracker.update_loop_interval = CTK_DPI_POLL_MS
+    except Exception:
+        pass
+
+def _resume_ctk_dpi_watch(window):
+    """Pencere tekrar görünür olduğunda DPI izleme döngüsünü (tek kopya) yeniden başlatır."""
+    try:
+        from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
+        if not ScalingTracker.update_loop_running:
+            ScalingTracker.update_loop_running = True
+            window.after(CTK_DPI_POLL_MS, ScalingTracker.check_dpi_scaling)
+    except Exception:
+        pass
+
+_tame_ctk_timers()
 
 # ==============================================================================
 # 1. WINDOWS IDENTITY
@@ -176,7 +233,7 @@ def check_single_instance():
     )
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         ctypes.windll.user32.MessageBoxW(
-            0, "ITU Net Assistant zaten arka planda çalışıyor!", "Bilgi", 0x40
+            0, "ITU Net Assistant is already running in the background!", "Info", 0x40
         )
         return False
     return True
@@ -296,9 +353,11 @@ AF_UNSPEC                 = 0
 AF_INET                   = 2
 GAA_FLAG_SKIP_ANYCAST     = 0x0002
 GAA_FLAG_SKIP_MULTICAST   = 0x0004
+GAA_FLAG_SKIP_DNS_SERVER  = 0x0008
 GAA_FLAG_INCLUDE_GATEWAYS = 0x0080
 ERROR_BUFFER_OVERFLOW     = 111
 ERROR_NO_DATA             = 232
+IF_TYPE_ETHERNET_CSMACD   = 6
 IF_TYPE_IEEE80211         = 71
 
 try:
@@ -379,6 +438,91 @@ try:
 except Exception:
     _iphlpapi = None
 
+try:
+    _iphlpapi_icmp = ctypes.windll.iphlpapi
+    _iphlpapi_icmp.IcmpCreateFile.restype  = wintypes.HANDLE
+    _iphlpapi_icmp.IcmpCreateFile.argtypes = []
+    _iphlpapi_icmp.IcmpCloseHandle.restype  = wintypes.BOOL
+    _iphlpapi_icmp.IcmpCloseHandle.argtypes = [wintypes.HANDLE]
+    _iphlpapi_icmp.IcmpSendEcho.restype  = wintypes.DWORD
+    _iphlpapi_icmp.IcmpSendEcho.argtypes = [
+        wintypes.HANDLE, ctypes.c_uint32, ctypes.c_void_p, wintypes.WORD,
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+    ]
+except Exception:
+    _iphlpapi_icmp = None
+
+def icmp_ping(ip, timeout_ms=1000):
+    """
+    ping.exe süreci başlatmadan IcmpSendEcho C API ile tek ICMP echo gönderir.
+    Dönüş: True (yanıt geldi) / False (yanıt yok) / None (API kullanılamıyor).
+    """
+    if not _iphlpapi_icmp:
+        return None
+    try:
+        addr = struct.unpack("<I", socket.inet_aton(ip))[0]
+    except OSError:
+        return None
+    h = _iphlpapi_icmp.IcmpCreateFile()
+    if not h or h == wintypes.HANDLE(-1).value:
+        return None
+    try:
+        payload = ctypes.create_string_buffer(b"ITUNET", 6)
+        reply   = ctypes.create_string_buffer(256)
+        n = _iphlpapi_icmp.IcmpSendEcho(h, addr, payload, 6, None, reply, ctypes.sizeof(reply), int(timeout_ms))
+        if n == 0:
+            return False
+        status = struct.unpack_from("<I", reply.raw, 4)[0]  # ICMP_ECHO_REPLY.Status (0 = IP_SUCCESS)
+        return status == 0
+    except Exception:
+        return None
+    finally:
+        _iphlpapi_icmp.IcmpCloseHandle(h)
+
+class _MIB_IFROW(ctypes.Structure):
+    _fields_ = [
+        ("wszName", wintypes.WCHAR * 256),
+        ("dwIndex", wintypes.DWORD),
+        ("dwType", wintypes.DWORD),
+        ("dwMtu", wintypes.DWORD),
+        ("dwSpeed", wintypes.DWORD),
+        ("dwPhysAddrLen", wintypes.DWORD),
+        ("bPhysAddr", ctypes.c_ubyte * 8),
+        ("dwAdminStatus", wintypes.DWORD),
+        ("dwOperStatus", wintypes.DWORD),
+        ("dwLastChange", wintypes.DWORD),
+        ("dwInOctets", wintypes.DWORD),
+        ("dwInUcastPkts", wintypes.DWORD),
+        ("dwInNUcastPkts", wintypes.DWORD),
+        ("dwInDiscards", wintypes.DWORD),
+        ("dwInErrors", wintypes.DWORD),
+        ("dwInUnknownProtos", wintypes.DWORD),
+        ("dwOutOctets", wintypes.DWORD),
+        ("dwOutUcastPkts", wintypes.DWORD),
+        ("dwOutNUcastPkts", wintypes.DWORD),
+        ("dwOutDiscards", wintypes.DWORD),
+        ("dwOutErrors", wintypes.DWORD),
+        ("dwOutQLen", wintypes.DWORD),
+        ("dwDescrLen", wintypes.DWORD),
+        ("bDescr", ctypes.c_ubyte * 256),
+    ]
+
+def get_adapter_rx_stats(if_index):
+    """
+    Adaptörün alınan bayt ve unicast paket sayaçlarını C API (GetIfEntry) ile okur (<0.05ms, 0 process).
+    Dönüş: (in_octets: int, in_ucast_pkts: int) veya None.
+    """
+    if not _iphlpapi or not if_index:
+        return None
+    try:
+        row = _MIB_IFROW()
+        row.dwIndex = int(if_index)
+        if _iphlpapi.GetIfEntry(ctypes.byref(row)) != 0:
+            return None
+        return int(row.dwInOctets), int(row.dwInUcastPkts)
+    except Exception:
+        return None
+
 def get_hotspot_clients_count(prefix="192.168.137."):
     """
     ARP tablosunu doğrudan C API (iphlpapi.GetIpNetTable) ile okuyarak
@@ -433,7 +577,7 @@ def _walk_ipv4_list(first):
 def enumerate_adapters():
     if not _iphlpapi:
         return None
-    flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS
+    flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS
     size  = 32768
     buf   = None
     for _ in range(4):
@@ -461,6 +605,7 @@ def enumerate_adapters():
         adapters.append({
             "name"       : a.FriendlyName or "",
             "description": a.Description or "",
+            "if_index"   : a.IfIndex,
             "if_type"    : a.IfType,
             "oper_status": a.OperStatus,
             "ipv4"       : [ip for ip in ipv4_all if not ip.startswith("169.254.")],
@@ -524,10 +669,13 @@ def get_wifi_interface_info():
         if _wlanapi.WlanEnumInterfaces(h, None, ctypes.byref(p_list)) != 0 or not p_list:
             _wlanapi.WlanCloseHandle(h, None)
             return None
-        info_list = ctypes.cast(p_list, ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)).contents
-        for i in range(info_list.dwNumberOfItems):
-            item = _WLAN_INTERFACE_INFO.from_address(ctypes.addressof(info_list.InterfaceInfo) + i * ctypes.sizeof(_WLAN_INTERFACE_INFO))
-            return h, bytes(item.InterfaceGuid), item.strInterfaceDescription
+        try:
+            info_list = ctypes.cast(p_list, ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)).contents
+            if info_list.dwNumberOfItems > 0:
+                item = _WLAN_INTERFACE_INFO.from_address(ctypes.addressof(info_list.InterfaceInfo))
+                return h, bytes(item.InterfaceGuid), item.strInterfaceDescription
+        finally:
+            _wlanapi.WlanFreeMemory(p_list)
         _wlanapi.WlanCloseHandle(h, None)
         return None
     except Exception:
@@ -590,6 +738,7 @@ class Config:
             "wifi_sleep_guard"    : True,
             "auto_hotspot_manage" : True,
             "auto_wifi_recovery"  : True,
+            "monochrome_tray_icon": False,
         }
         self.data = self.load()
 
@@ -605,6 +754,8 @@ class Config:
                     value = merged.get(key)
                     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                         merged[key] = self.defaults[key]
+                if merged["check_interval"] < 3:
+                    merged["check_interval"] = 3
                 if not isinstance(merged.get("adapter_name"), str) or not merged["adapter_name"].strip():
                     merged["adapter_name"] = self.defaults["adapter_name"]
                 bool_keys = (
@@ -613,6 +764,7 @@ class Config:
                     "wifi_sleep_guard",
                     "auto_hotspot_manage",
                     "auto_wifi_recovery",
+                    "monochrome_tray_icon",
                 )
                 for key in bool_keys:
                     if not isinstance(merged.get(key), bool):
@@ -640,18 +792,28 @@ class NetworkWorker:
     HOTSPOT_MAX_BACKOFF        = 1800  # Hata sürdükçe bekleme 30s,60s,120s... şeklinde artar, en fazla 30 dk
     HOTSPOT_SHARING_FAIL_LIMIT = 2   # Kaç ardışık paylaşım/DNS hatasında hotspot yeniden başlatılsın
 
-    FAILS_BEFORE_RESET = 3
-    POST_ACTION_GRACE  = 30
-    RESET_BACKOFF      = [0, 30, 60, 120, 300, 600]
-    STABLE_RESET_CLEAR = 180
-    NETSH_TIMEOUT      = 30
-    DHCP_WAIT          = 25
+    FAILS_BEFORE_RESET          = 3
+    FAILS_BEFORE_RESET_GW_ALIVE = 5  # Gateway yanıt veriyorsa (kart/kablo canlıysa) yanlış reseti önlemek için daha yüksek eşik
+    POST_ACTION_GRACE           = 30
+    RESET_BACKOFF               = [0, 30, 60, 120, 300, 600]
+    STABLE_RESET_CLEAR          = 180
+    NETSH_TIMEOUT               = 30
+    DHCP_WAIT                   = 25
 
     CHECK_TARGETS = [
-        ("1.1.1.1", 80),
-        ("1.0.0.1", 80),
-        ("8.8.8.8", 53),
+        ("1.1.1.1", 443),        # Cloudflare HTTPS
+        ("8.8.8.8", 443),        # Google HTTPS
+        ("9.9.9.9", 443),        # Quad9 HTTPS
+        ("1.0.0.1", 443),        # Cloudflare Secondary HTTPS
+        ("208.67.222.222", 443), # OpenDNS HTTPS
     ]
+    ICMP_FALLBACK_IPS = ("1.1.1.1", "8.8.8.8")
+    MODULE_KEYS = (
+        "auto_ethernet_repair",
+        "wifi_sleep_guard",
+        "auto_hotspot_manage",
+        "auto_wifi_recovery",
+    )
 
     def __init__(self, config):
         self.config = config
@@ -660,12 +822,14 @@ class NetworkWorker:
         self._running.set()
         self._stop_event = threading.Event()
         self._active     = threading.Event()
-        self._active.set()
+        any_enabled = any(self.config.data.get(k, False) for k in self.MODULE_KEYS)
+        if any_enabled:
+            self._active.set()
 
         self._reset_lock   = threading.Lock()
         self._hotspot_lock = threading.Lock()
 
-        self._status      = Status.INITIALIZING
+        self._status      = Status.INITIALIZING if any_enabled else Status.PAUSED
         self._status_lock = threading.Lock()
 
         # Hotspot
@@ -689,6 +853,10 @@ class NetworkWorker:
         self._wifi_last_seen_networks      = -1
         self._wifi_dead_streak             = 0
         self._hotspot_security_stopped_since = None
+        self._evt_last_check               = 0.0
+        self._sleep_guard_last_check       = 0.0
+        self._wlan_h                       = None   # Önbelleğe alınmış WLAN istemci handle'ı
+        self._wlan_guid                    = None
 
         # Reset & Baglanti
         self._consecutive_failures = 0
@@ -701,6 +869,7 @@ class NetworkWorker:
         self._healthy_since        = None
         self._cable_unplugged_logged = False
         self._last_adapter_ip      = None
+        self._check_rr_idx         = 0
 
     @property
     def status(self):
@@ -768,31 +937,56 @@ class NetworkWorker:
                 return is_up, ip
         return False, None
 
+    @staticmethod
+    def _tcp_probe(ip, port, bind_ip=None, timeout=2.0):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            if bind_ip:
+                s.bind((bind_ip, 0))
+            s.connect((ip, port))
+            return True
+        except OSError:
+            return False
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
     def _run_checks(self, bind_ip=None):
         """
-        Ethernet IP'sine bağlı soket ile hedefleri sırayla dener (kısa devre / short-circuit).
-        İlk hedef başarılı olursa hemen döner (ortalama 2-15 ms, 0 thread oluşturma, minimum ağ yükü).
-        İlk hedef başarısız olursa diğer hedeflere sırayla geçilir.
+        Farklı sağlayıcılara (Port 443) round-robin sırayla TCP kontrolü yapar.
+        İlk hedef başarılı olursa hemen döner (tek hedefi 5s'de bir dövüp rate-limit yemeyi önler).
+        Ethernet IP'sine bağlı denemeler başarısız olursa VPN/tünel koruması için bind etmeden
+        ve son çare olarak C-API ICMP ping ile dış erişimi doğrular.
         """
         if not bind_ip:
             return False
 
-        for ip, port in self.CHECK_TARGETS:
-            s = None
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(1.5)
-                s.bind((bind_ip, 0))
-                s.connect((ip, port))
+        n = len(self.CHECK_TARGETS)
+        start = self._check_rr_idx % n
+        self._check_rr_idx = (start + 1) % n
+        rotated = [self.CHECK_TARGETS[(start + i) % n] for i in range(n)]
+
+        # 1) Ethernet IP'sine bağlı TCP 443 (en fazla 3 farklı sağlayıcı dene)
+        for ip, port in rotated[:3]:
+            if self._tcp_probe(ip, port, bind_ip=bind_ip, timeout=2.0):
                 return True
-            except OSError:
-                continue
-            finally:
-                if s is not None:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
+
+        # 2) VPN / split-tunnel koruması: bind(eth_ip) VPN güvenlik duvarına takıldıysa
+        #    sistem varsayılan rotası üzerinden (bind etmeden) interneti doğrula
+        for ip, port in self.CHECK_TARGETS[:2]:
+            if self._tcp_probe(ip, port, bind_ip=None, timeout=2.0):
+                return True
+
+        # 3) Son çare: TCP geçici tıkanıklığı varsa C-API ICMP ping ile ham IP erişimini doğrula
+        for ip in self.ICMP_FALLBACK_IPS:
+            if icmp_ping(ip, 1500) is True:
+                return True
+
         return False
 
     def is_connected(self, bind_ip=None):
@@ -803,22 +997,29 @@ class NetworkWorker:
     def _raw_check(self, bind_ip=None):
         return self._run_checks(bind_ip=bind_ip)
 
-    def _diagnose_failure(self, adapter):
-        adapters = enumerate_adapters() or []
+    def _diagnose_failure(self, adapter, adapters=None):
+        """Dönüş: (durum_metni: str, gateway_canli_mi: bool)"""
+        if adapters is None:
+            adapters = enumerate_adapters() or []
         for d in adapters:
             if d["name"].lower() == adapter.lower():
                 gws = d["gateways"]
                 if not gws:
-                    return "Varsayılan ağ geçidi (Gateway) yok"
+                    return "Varsayılan ağ geçidi (Gateway) yok", False
                 gw = gws[0]
+                alive = icmp_ping(gw, 1000)
+                if alive is True:
+                    return f"Gateway ({gw}) yanıt veriyor, dış internet erişimi yok", True
+                if alive is False:
+                    return f"Gateway ({gw}) yanıt vermiyor (yerel hat kopuk)", False
                 try:
                     r = run_cmd(["ping", "-n", "1", "-w", "1000", gw], timeout=3, label="ping-gw")
                     if r.returncode == 0 and "TTL=" in r.stdout.upper():
-                        return f"Gateway ({gw}) yanıt veriyor, dış internet erişimi yok"
-                    return f"Gateway ({gw}) yanıt vermiyor (yerel hat kopuk)"
+                        return f"Gateway ({gw}) yanıt veriyor, dış internet erişimi yok", True
+                    return f"Gateway ({gw}) yanıt vermiyor (yerel hat kopuk)", False
                 except Exception:
-                    return f"Gateway ({gw}) pinglenemedi"
-        return "Adaptör bilgisi alınamadı"
+                    return f"Gateway ({gw}) pinglenemedi", False
+        return "Adaptör bilgisi alınamadı", False
 
     def has_wifi_hardware(self, adapters=None):
         if not _iphlpapi:
@@ -897,21 +1098,23 @@ class NetworkWorker:
         köprüsüne gerçek bir DNS sorgusu göndererek bağlı cihazlara internet gidip gitmediğini
         test eder (~2-15 ms, 0 process, ~38 byte).
         """
-        nonce = int(time.time() * 1000) & 0xFFFF
-        queries = [
-            (f"chk-{nonce:04x}.cloudflare.com", True),  # Önbelleğe takılmaz, canlı upstream iletimini kanıtlar
-            ("one.one.one.one", False),                 # Yedek standart A kaydı sorgusu
-        ]
+        # Not: ICS DNS vekili NXDOMAIN yanıtlarında authority kaydı döndürmediği için eski
+        # "rastgele alt alan adı" sorgusu hep başarısız olup 3 ayrı ağ isteğine yol açıyordu.
+        # Upstream internet zaten Ethernet kontrolüyle doğrulanıyor; burada ICS DNS vekilinin
+        # canlı olduğunu tek bir sorguyla kanıtlamak yeterli.
+        queries = [("one.one.one.one", False)]
         for domain, allow_nx in queries:
             txid, packet = self._build_dns_query(domain)
             # 1) UDP 53 (en hızlı yol)
             s = None
+            got_reply = False
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 s.settimeout(1.5)
                 s.bind((hotspot_ip, 0))
                 s.sendto(packet, (hotspot_ip, 53))
                 resp, _ = s.recvfrom(512)
+                got_reply = True
                 if self._is_valid_dns_reply(resp, txid, allow_nxdomain=allow_nx):
                     return True
             except OSError:
@@ -923,7 +1126,10 @@ class NetworkWorker:
                     except OSError:
                         pass
 
-            # 2) TCP 53 yedek kontrolü
+            if got_reply:
+                # Vekil yanıt verdi ama geçersiz (örn. upstream yokken hızlı NXDOMAIN) -> TCP'yi boşuna deneme
+                continue
+            # 2) TCP 53 yedek kontrolü (UDP hiç yanıt alamadıysa)
             s = None
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -956,10 +1162,12 @@ class NetworkWorker:
         gizlilik iznini veya geçmişini asla tetiklemez.
         Dönüş: (is_healthy: bool, reason: str)
         """
-        info = get_wifi_interface_info()
-        if not info:
-            return True, "No WLAN NIC"
-        h, guid_bytes, desc = info
+        if self._wlan_h is None or self._wlan_guid is None:
+            info = get_wifi_interface_info()
+            if not info:
+                return True, "No WLAN NIC"
+            self._wlan_h, self._wlan_guid, _desc = info
+        h, guid_bytes = self._wlan_h, self._wlan_guid
         try:
             guid_buf = (wintypes.BYTE * 16)(*guid_bytes)
             data_size = wintypes.DWORD()
@@ -979,6 +1187,8 @@ class NetworkWorker:
                 ctypes.byref(opcode_type),
             )
             if ret != 0:
+                # Handle geçersizleşmiş olabilir (WlanSvc yeniden başladı / kart resetlendi) -> sonraki turda yeniden aç
+                self._close_wlan_handle()
                 self._wifi_dead_streak += 1
                 if self._wifi_dead_streak >= 3:
                     return False, f"Wi-Fi radyo sürücüsü yanıt vermiyor (C API Hata: {ret})"
@@ -999,11 +1209,18 @@ class NetworkWorker:
             self._wifi_dead_streak = 0
             return True, "OK"
         except Exception:
+            self._close_wlan_handle()
             return True, "OK"
-        finally:
-            _wlanapi.WlanCloseHandle(h, None)
 
-    def _check_hotspot_health(self):
+    def _close_wlan_handle(self):
+        h, self._wlan_h, self._wlan_guid = self._wlan_h, None, None
+        if h is not None and _wlanapi:
+            try:
+                _wlanapi.WlanCloseHandle(h, None)
+            except Exception:
+                pass
+
+    def _check_hotspot_health(self, adapters=None):
         """
         PowerShell çalıştırmadan (<10ms, 0 process) Hotspot'un gerçekten açık olduğunu,
         sanal adaptörün IP'sinin korunduğunu, icssvc + SharedAccess (ICS) servislerinin
@@ -1011,7 +1228,7 @@ class NetworkWorker:
         motorunun kilitlenmediğini doğrular.
         Dönüş: (is_healthy: bool, needs_restart: bool, reason: str)
         """
-        v_up, v_ip, v_name = self.get_hotspot_virtual_adapter()
+        v_up, v_ip, v_name = self.get_hotspot_virtual_adapter(adapters=adapters)
         if not v_up:
             self._hotspot_virtual_ip = None
             return False, False, "Hotspot sanal adaptörü kapalı"
@@ -1070,15 +1287,18 @@ class NetworkWorker:
                     return False, True, f"{mins} dakikadır hiç istemci bağlanmadı (sessiz bozulma ihtimaline karşı tazeleniyor)"
 
             # 2) WLAN-AutoConfig logunda 'Wireless security stopped' (11004 / 8008) takılması kontrolü
+            #    Olay günlüğü sorgusu EventLog servisinde iş yaptığı için 60 sn'de bir yapılır.
             now = time.time()
-            if check_wlan_security_event_stopped():
-                if self._hotspot_security_stopped_since is None:
-                    self._hotspot_security_stopped_since = now
-                elif now - self._hotspot_security_stopped_since >= 25:
+            if now - self._evt_last_check >= 60:
+                self._evt_last_check = now
+                if check_wlan_security_event_stopped():
+                    if self._hotspot_security_stopped_since is None:
+                        self._hotspot_security_stopped_since = now
+                    elif now - self._hotspot_security_stopped_since >= 25:
+                        self._hotspot_security_stopped_since = None
+                        return False, True, "Wi-Fi Direct güvenlik motoru durdu (Event 11004 / WPA2 kilitlendi)"
+                else:
                     self._hotspot_security_stopped_since = None
-                    return False, True, "Wi-Fi Direct güvenlik motoru durdu (Event 11004 / WPA2 kilitlendi)"
-            else:
-                self._hotspot_security_stopped_since = None
 
             return True, False, "OK"
 
@@ -1211,8 +1431,36 @@ class NetworkWorker:
         except Exception as e:
             logging.warning(f"Wi-Fi reset öncesi Hotspot durdurulamadı (devam ediliyor): {e}")
 
-    def manage_hotspot(self, force=False, adapters=None):
+    def _maintain_wifi_independent(self, adapters=None):
+        """
+        Auto Hotspot Monitor kapalıyken bile Auto Wi-Fi Recovery ve Wi-Fi D0 Sleep Guard
+        modüllerinin birbirinden bağımsız çalışmasını sağlar.
+        """
+        want_recovery = self.config.data.get("auto_wifi_recovery", True)
+        want_guard    = self.config.data.get("wifi_sleep_guard", True)
+        if not want_recovery and not want_guard:
+            return
+        if adapters is None:
+            adapters = enumerate_adapters()
+        wifi = self.has_wifi_hardware(adapters=adapters)
+        if wifi != self._wifi_hw_present:
+            if wifi:
+                logging.info("Kullanılabilir Wi-Fi bağdaştırıcısı algılandı.")
+            else:
+                logging.warning("Kullanılabilir Wi-Fi bağdaştırıcısı bulunamadı (devre dışı veya Kod 10 hatası).")
+                if want_recovery:
+                    self.recover_wifi_hardware()
+            self._wifi_hw_present = wifi
+        if not wifi or not want_guard:
+            return
+        now = time.time()
+        if now - self._sleep_guard_last_check >= self.HOTSPOT_ON_INTERVAL:
+            self._sleep_guard_last_check = now
+            self._keepalive_and_check_wifi_radio()
+
+    def manage_hotspot(self, force=False, adapters=None, wait=False):
         if not force and not self.config.data.get("auto_hotspot_manage", True):
+            self._maintain_wifi_independent(adapters=adapters)
             return
         now = time.time()
         if adapters is None:
@@ -1241,19 +1489,22 @@ class NetworkWorker:
         )
         if not force and not self._hotspot_needs_restart and (now - self._hotspot_last_check < interval):
             return
-        if not self._hotspot_lock.acquire(blocking=False):
+        if not self._hotspot_lock.acquire(blocking=wait):
             return
         self._hotspot_last_check = now
 
-        threading.Thread(target=self._hotspot_worker, daemon=True).start()
+        if wait:
+            self._hotspot_worker(adapters)
+        else:
+            threading.Thread(target=self._hotspot_worker, args=(adapters,), daemon=True).start()
 
-    def _hotspot_worker(self):
+    def _hotspot_worker(self, adapters=None):
         try:
             restart_reason = self._hotspot_needs_restart
             needs_restart  = bool(restart_reason)
 
             if not needs_restart:
-                healthy, health_restart, reason = self._check_hotspot_health()
+                healthy, health_restart, reason = self._check_hotspot_health(adapters)
                 if healthy:
                     if self._hotspot_last_state != "On":
                         logging.info(f"Mobil Etkin Nokta (Hotspot) aktif ve internet paylaşımı sağlıklı (Gateway: {self._hotspot_virtual_ip}).")
@@ -1369,13 +1620,33 @@ class NetworkWorker:
 
         try:
             if not is_manual:
-                is_up, bind_ip = self.get_adapter_info(adapter)
+                ads_pre = enumerate_adapters() if _iphlpapi else None
+                is_up, bind_ip = self.get_adapter_info(adapter, adapters=ads_pre)
                 if not is_up:
                     logging.info(f"Reset iptal edildi: '{adapter}' kablosu takılı değil.")
                     self.status = Status.NO_CABLE
                     return
 
+                eth_if_index = next(
+                    (d.get("if_index") for d in (ads_pre or []) if d["name"].lower() == adapter.lower()),
+                    None,
+                )
+                rx1 = get_adapter_rx_stats(eth_if_index)
                 time.sleep(1.5)
+                rx2 = get_adapter_rx_stats(eth_if_index)
+                if rx1 and rx2:
+                    d_bytes = (rx2[0] - rx1[0]) & 0xFFFFFFFF
+                    d_pkts  = (rx2[1] - rx1[1]) & 0xFFFFFFFF
+                    if d_bytes >= 2048 and d_pkts >= 5:
+                        logging.info(
+                            f"Reset iptal edildi: '{adapter}' üzerinde aktif veri akışı algılandı "
+                            f"(+{d_bytes} B, +{d_pkts} unicast paket / 1.5s)."
+                        )
+                        self._consecutive_failures = 0
+                        self._first_failure_at     = None
+                        self.status                = Status.ACTIVE
+                        return
+
                 is_up, bind_ip = self.get_adapter_info(adapter)
                 if not is_up:
                     self.status = Status.NO_CABLE
@@ -1384,6 +1655,7 @@ class NetworkWorker:
                     logging.info("Reset iptal edildi: bağlantı yeniden kontrol sırasında kendiliğinden düzeldi.")
                     self._consecutive_failures = 0
                     self._first_failure_at     = None
+                    self.status                = Status.ACTIVE
                     return
 
             self.status = Status.RESETTING
@@ -1484,12 +1756,12 @@ class NetworkWorker:
         finally:
             self._reset_lock.release()
 
-    def restart_hotspot(self, reason="Kullanıcı manuel yeniden başlattı"):
+    def restart_hotspot(self, reason="Manual restart by user", wait=False):
         """Mobil Etkin Noktayı (Hotspot) ve ICS internet paylaşım köprüsünü yeniden başlatır."""
         self._hotspot_needs_restart = reason
         self._hotspot_last_check    = 0.0
         self._hotspot_backoff_until = 0.0
-        self.manage_hotspot(force=True)
+        self.manage_hotspot(force=True, wait=wait)
 
     def _monitor_tick(self):
         if not self._active.is_set():
@@ -1549,13 +1821,14 @@ class NetworkWorker:
 
         self._consecutive_failures += 1
         n = self._consecutive_failures
-        diag = self._diagnose_failure(adapter)
-        if n <= self.FAILS_BEFORE_RESET:
-            logging.warning(f"İnternet bağlantısı kurulamadı ({n}/{self.FAILS_BEFORE_RESET}). Durum: {diag}")
+        diag, gw_alive = self._diagnose_failure(adapter, adapters=adapters)
+        req_fails = self.FAILS_BEFORE_RESET_GW_ALIVE if gw_alive else self.FAILS_BEFORE_RESET
+        if n <= req_fails:
+            logging.warning(f"İnternet bağlantısı kurulamadı ({n}/{req_fails}). Durum: {diag}")
         else:
             self._log_throttled("eth_nofail", logging.WARNING, f"İnternet bağlantısı hala yok ({n}. ardışık başarısız kontrol). Durum: {diag}", every=120)
 
-        if n < self.FAILS_BEFORE_RESET:
+        if n < req_fails:
             return
 
         if now < self._next_reset_allowed:
@@ -1570,23 +1843,26 @@ class NetworkWorker:
     def run(self):
         logging.info("=== İZLEME BAŞLATILDI ===")
 
-        startup_delay = self.config.data.get("startup_delay", 15)
-        logging.info(f"Ethernet bağlantısının oturması bekleniyor (en fazla {startup_delay}s)...")
-        t0       = time.time()
-        deadline = t0 + startup_delay
-        ready    = False
-        is_up, eth_ip = False, None
+        if self._active.is_set():
+            startup_delay = self.config.data.get("startup_delay", 15)
+            logging.info(f"Ethernet bağlantısının oturması bekleniyor (en fazla {startup_delay}s)...")
+            t0       = time.time()
+            deadline = t0 + startup_delay
+            ready    = False
+            is_up, eth_ip = False, None
 
-        while self._running.is_set() and time.time() < deadline:
-            is_up, eth_ip = self.get_adapter_info()
-            if is_up and eth_ip and self._raw_check(bind_ip=eth_ip):
-                logging.info(f"Ethernet hazır ve internete bağlı (IP: {eth_ip}).")
-                ready = True
-                break
-            self._stop_event.wait(1.0)
+            while self._running.is_set() and self._active.is_set() and time.time() < deadline:
+                is_up, eth_ip = self.get_adapter_info()
+                if is_up and eth_ip and self._raw_check(bind_ip=eth_ip):
+                    logging.info(f"Ethernet hazır ve internete bağlı (IP: {eth_ip}).")
+                    ready = True
+                    break
+                self._stop_event.wait(1.0)
 
-        if not ready:
-            logging.warning(f"Ethernet {startup_delay}s içinde hazır olamadı; izleme döngüsüne geçiliyor.")
+            if not ready and self._active.is_set():
+                logging.warning(f"Ethernet {startup_delay}s içinde hazır olamadı; izleme döngüsüne geçiliyor.")
+        else:
+            logging.info("Tüm modüller kapalı olduğu için izleme pasif (bekleme) durumunda başlatıldı.")
 
         while self._running.is_set():
             try:
@@ -1609,6 +1885,17 @@ class NetworkWorker:
 
         logging.info("=== İZLEME DURDURULDU ===")
 
+def is_windows_light_taskbar():
+    """Windows görev çubuğu açık tema kullanıyorsa True, koyu tema kullanıyorsa False döndürür."""
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            val, _ = winreg.QueryValueEx(key, "SystemUsesLightTheme")
+            return val == 1
+    except Exception:
+        return False
+
 # ==============================================================================
 # 7. UI APP
 # ==============================================================================
@@ -1618,12 +1905,18 @@ class ITUApp:
         self.worker     = NetworkWorker(self.config)
         self.window     = None
         self.icon_photo = None
-        self.tray_img   = None
+        self.app_icon_img    = None
+        self.tray_img        = None
+        self._has_icon_asset = False
+        self.tray_icon       = None
         self._advanced_visible = False
-        self._module_vars = {}
-        self._ui_loop_id = None
-        self._last_ui_status = None
-        self._window_visible = False
+        self._module_vars      = {}
+        self._module_switches  = []
+        self._settings_win     = None
+        self._action_busy      = False
+        self._ui_loop_id       = None
+        self._last_ui_status   = None
+        self._window_visible   = False
 
         self.load_raw_assets()
 
@@ -1648,29 +1941,38 @@ class ITUApp:
         )
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
-    def _tray_open(self, *_):
+    def _ui_call(self, fn):
         if self.window:
-            self.window.after(0, self._bring_to_front)
+            try:
+                self.window.after(0, fn)
+                return True
+            except Exception:
+                return False
+        return False
+
+    def _tray_open(self, *_):
+        self._ui_call(self._bring_to_front)
 
     def _tray_reset_eth(self, *_):
-        threading.Thread(
-            target=self.worker.reset_adapter_logic, args=(True,), daemon=True
-        ).start()
+        if not self._ui_call(self.handle_reset_ethernet):
+            threading.Thread(
+                target=self.worker.reset_adapter_logic, args=(True,), daemon=True
+            ).start()
 
     def _tray_reset_wifi(self, *_):
-        threading.Thread(
-            target=self.worker.reset_wifi_adapter_logic, daemon=True
-        ).start()
+        if not self._ui_call(self.handle_reset_wifi):
+            threading.Thread(
+                target=self.worker.reset_wifi_adapter_logic, daemon=True
+            ).start()
 
     def _tray_restart_hotspot(self, *_):
-        threading.Thread(
-            target=self.worker.restart_hotspot, args=("Sistem tepsisi manuel reset",), daemon=True
-        ).start()
+        if not self._ui_call(lambda: self.handle_restart_hotspot("Manual restart from system tray")):
+            threading.Thread(
+                target=self.worker.restart_hotspot, args=("Manual restart from system tray",), daemon=True
+            ).start()
 
     def _tray_force_reset(self, *_):
-        threading.Thread(
-            target=self.worker.reset_adapter_logic, args=(True,), daemon=True
-        ).start()
+        self._tray_reset_eth()
 
     def _tray_exit(self, *_):
         self.exit_app()
@@ -1678,8 +1980,14 @@ class ITUApp:
     def _bring_to_front(self):
         self._window_visible = True
         self.window.deiconify()
+        try:
+            if self.window.state() == "iconic":
+                self.window.state("normal")
+        except Exception:
+            pass
         self.window.lift()
         self.window.focus_force()
+        _resume_ctk_dpi_watch(self.window)
         self._start_ui_loop()
 
     def load_raw_assets(self):
@@ -1687,7 +1995,9 @@ class ITUApp:
             if path and os.path.exists(path):
                 try:
                     with Image.open(path) as pil_img:
-                        self.tray_img = pil_img.resize((64, 64), Image.Resampling.LANCZOS)
+                        self.app_icon_img = pil_img.convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+                        self._has_icon_asset = True
+                    self.tray_img = self._get_tray_image()
                     return
                 except Exception:
                     pass
@@ -1696,7 +2006,30 @@ class ITUApp:
     def _fallback_tray_img(self):
         img = Image.new("RGB", (64, 64), (0, 120, 215))
         ImageDraw.Draw(img).text((10, 20), "ITU", fill="white")
+        self.app_icon_img = img
         self.tray_img = img
+        self._has_icon_asset = False
+
+    def _make_monochrome_icon(self, base_img, light_taskbar=False):
+        rgba = base_img.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        rgb = (0, 0, 0) if light_taskbar else (255, 255, 255)
+        mono = Image.new("RGBA", rgba.size, (*rgb, 0))
+        mono.putalpha(alpha)
+        return mono
+
+    def _get_tray_image(self):
+        if self.config.data.get("monochrome_tray_icon", False) and self._has_icon_asset and self.app_icon_img:
+            return self._make_monochrome_icon(self.app_icon_img, is_windows_light_taskbar())
+        return self.app_icon_img
+
+    def _apply_tray_icon(self):
+        self.tray_img = self._get_tray_image()
+        if self.tray_icon and self.tray_img:
+            try:
+                self.tray_icon.icon = self.tray_img
+            except Exception as e:
+                logging.warning(f"Sistem tepsisi ikonu güncellenemedi: {e}")
 
     def manage_task_scheduler(self, enabled):
         task_name = "ITUNetAssistant"
@@ -1748,8 +2081,8 @@ class ITUApp:
             except Exception:
                 pass
 
-        if self.tray_img:
-            self.icon_photo = ImageTk.PhotoImage(self.tray_img)
+        if self.app_icon_img:
+            self.icon_photo = ImageTk.PhotoImage(self.app_icon_img)
             try:
                 self.window.wm_iconphoto(True, self.icon_photo)
             except Exception:
@@ -1852,25 +2185,26 @@ class ITUApp:
             self.window.geometry("390x475")
 
     def _setup_advanced_modules(self, parent):
+        self._module_switches = []
         modules = [
             (
                 "Auto Ethernet Repair",
-                "Ethernet kesildiğinde adaptörü otomatik onarır/resetler.",
+                "Automatically repairs/resets Ethernet if the connection drops.",
                 "auto_ethernet_repair"
             ),
             (
                 "Wi-Fi D0 Sleep Guard",
-                "PCIe uyku modunu (RTD3) engelleyip kartı uyanık tutar.",
+                "Prevents PCIe sleep (RTD3) and keeps the Wi-Fi radio awake.",
                 "wifi_sleep_guard"
             ),
             (
                 "Auto Hotspot Monitor",
-                "Hotspot'u açık tutar ve internet paylaşımını doğrular.",
+                "Keeps Mobile Hotspot on and verifies internet sharing (ICS).",
                 "auto_hotspot_manage"
             ),
             (
                 "Auto Wi-Fi Recovery",
-                "Wi-Fi kartı donarsa veya Kod 10 verirse sürücüyü yeniler.",
+                "Re-enables the Wi-Fi adapter if it freezes or throws Code 10.",
                 "auto_wifi_recovery"
             ),
         ]
@@ -1895,6 +2229,7 @@ class ITUApp:
                 command=make_cmd(key, var),
             )
             sw.pack(anchor="w")
+            self._module_switches.append(sw)
 
             lbl = ctk.CTkLabel(
                 row,
@@ -1915,8 +2250,9 @@ class ITUApp:
             logging.error(f"Modül ayarı kaydedilemedi: {e}")
 
         # Tüm modüller kapalıysa sistemi pasife al; en az biri açıksa aktif et
-        any_enabled = any(self.config.data.get(k, False) for k in ("auto_ethernet_repair", "wifi_sleep_guard", "auto_hotspot_manage", "auto_wifi_recovery"))
+        any_enabled = any(self.config.data.get(k, False) for k in NetworkWorker.MODULE_KEYS)
         self.worker.is_active = any_enabled
+        self._refresh_status_label()
 
     def _start_ui_loop(self):
         self._stop_ui_loop()
@@ -1930,11 +2266,10 @@ class ITUApp:
                 pass
             self._ui_loop_id = None
 
-    def update_ui_loop(self):
-        self._ui_loop_id = None
-        if not self.window or not self._window_visible:
+    def _refresh_status_label(self):
+        if not self.window:
             return
-        any_enabled = any(self.config.data.get(k, False) for k in ("auto_ethernet_repair", "wifi_sleep_guard", "auto_hotspot_manage", "auto_wifi_recovery"))
+        any_enabled = any(self.config.data.get(k, False) for k in NetworkWorker.MODULE_KEYS)
         if not self.worker.is_active or not any_enabled:
             status_text = "Status: Passive (All Modules Off)" if not any_enabled else "Status: Passive (Deactivated)"
             color = "gray"
@@ -1954,30 +2289,49 @@ class ITUApp:
         if new_state != self._last_ui_status:
             self.status_lbl.configure(text=status_text, text_color=color)
             self._last_ui_status = new_state
+
+    def update_ui_loop(self):
+        self._ui_loop_id = None
+        if not self.window or not self._window_visible:
+            return
+        self._refresh_status_label()
         self._ui_loop_id = self.window.after(1000, self.update_ui_loop)
 
     def _set_actions_busy(self, busy, active_btn=None, busy_text=""):
-        buttons = [
+        self._action_busy = busy
+        widgets = [
             self.btn_act,
             self.btn_deact,
             self.btn_reset_eth,
             self.btn_reset_wifi,
             self.btn_restart_hotspot,
+            *self._module_switches,
         ]
         state = "disabled" if busy else "normal"
-        for b in buttons:
-            if b:
-                b.configure(state=state)
+        for w in widgets:
+            if w:
+                try:
+                    w.configure(state=state)
+                except Exception:
+                    pass
         if busy and active_btn:
-            active_btn.configure(text=busy_text)
+            try:
+                active_btn.configure(text=busy_text)
+            except Exception:
+                pass
 
     def _on_action_finished(self, btn, orig_text):
         if btn:
-            btn.configure(text=orig_text)
+            try:
+                btn.configure(text=orig_text)
+            except Exception:
+                pass
         self._set_actions_busy(False)
+        self._refresh_status_label()
 
     def handle_act(self):
-        self._set_actions_busy(True, self.btn_act, "Activating...")
+        if self._action_busy:
+            return
         self.worker.is_active = True
         for key, var in self._module_vars.items():
             var.set(True)
@@ -1986,10 +2340,11 @@ class ITUApp:
             self.config.save()
         except Exception:
             pass
-        self.window.after(800, lambda: self._on_action_finished(self.btn_act, "ACTIVATE ALL"))
+        self._refresh_status_label()
 
     def handle_deact(self):
-        self._set_actions_busy(True, self.btn_deact, "Deactivating...")
+        if self._action_busy:
+            return
         self.worker.is_active = False
         for key, var in self._module_vars.items():
             var.set(False)
@@ -1998,37 +2353,39 @@ class ITUApp:
             self.config.save()
         except Exception:
             pass
-        self.window.after(800, lambda: self._on_action_finished(self.btn_deact, "DEACTIVATE ALL"))
+        self._refresh_status_label()
 
     def handle_reset_ethernet(self):
+        if self._action_busy:
+            return
         self._set_actions_busy(True, self.btn_reset_eth, "Resetting Ethernet...")
         def work():
             try:
                 self.worker.reset_adapter_logic(True)
             finally:
-                if self.window:
-                    self.window.after(0, lambda: self._on_action_finished(self.btn_reset_eth, "Restart Ethernet Adapter"))
+                self._ui_call(lambda: self._on_action_finished(self.btn_reset_eth, "Restart Ethernet Adapter"))
         threading.Thread(target=work, daemon=True).start()
 
     def handle_reset_wifi(self):
+        if self._action_busy:
+            return
         self._set_actions_busy(True, self.btn_reset_wifi, "Resetting Wi-Fi...")
         def work():
             try:
                 self.worker.reset_wifi_adapter_logic()
             finally:
-                if self.window:
-                    self.window.after(0, lambda: self._on_action_finished(self.btn_reset_wifi, "Restart Wi-Fi Adapter"))
+                self._ui_call(lambda: self._on_action_finished(self.btn_reset_wifi, "Restart Wi-Fi Adapter"))
         threading.Thread(target=work, daemon=True).start()
 
-    def handle_restart_hotspot(self):
+    def handle_restart_hotspot(self, reason="Manual restart by user"):
+        if self._action_busy:
+            return
         self._set_actions_busy(True, self.btn_restart_hotspot, "Restarting Hotspot...")
         def work():
             try:
-                self.worker.restart_hotspot("Kullanıcı manuel yeniden başlattı")
-                time.sleep(3)
+                self.worker.restart_hotspot(reason, wait=True)
             finally:
-                if self.window:
-                    self.window.after(0, lambda: self._on_action_finished(self.btn_restart_hotspot, "Restart Mobile Hotspot"))
+                self._ui_call(lambda: self._on_action_finished(self.btn_restart_hotspot, "Restart Mobile Hotspot"))
         threading.Thread(target=work, daemon=True).start()
 
     def handle_reset(self):
@@ -2040,18 +2397,58 @@ class ITUApp:
         except OSError as e:
             logging.error(f"Log dosyası açılamadı: {e}")
 
+    def _close_settings_win(self):
+        win = self._settings_win
+        self._settings_win = None
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
     def open_settings(self):
+        if self._settings_win is not None:
+            try:
+                if self._settings_win.winfo_exists():
+                    self._settings_win.deiconify()
+                    if self._settings_win.state() == "iconic":
+                        self._settings_win.state("normal")
+                    self._settings_win.lift()
+                    self._settings_win.focus_force()
+                    return
+            except Exception:
+                pass
+            self._settings_win = None
+
         win = ctk.CTkToplevel(self.window)
+        self._settings_win = win
         win.title("Settings")
-        win.geometry("320x420")
-        win.attributes("-topmost", True)
+        w, h = 360, 440
+        try:
+            self.window.update_idletasks()
+            px = self.window.winfo_x() + max(0, (self.window.winfo_width() - w) // 2)
+            py = self.window.winfo_y() + max(0, (self.window.winfo_height() - h) // 2)
+            win.geometry(f"{w}x{h}+{px}+{py}")
+        except Exception:
+            win.geometry(f"{w}x{h}")
+        win.resizable(False, False)
+        win.transient(self.window)
+        win.protocol("WM_DELETE_WINDOW", self._close_settings_win)
+
         if os.path.exists(ICON_ICO_PATH):
             try:
                 ico_abs = os.path.abspath(ICON_ICO_PATH)
-                win._windows_set_titlebar_icon = lambda: win.iconbitmap(ico_abs)
-                win.iconbitmap(ico_abs)
-                win.after(250, lambda: win.iconbitmap(ico_abs))
-                win.after(600, lambda: win.iconbitmap(ico_abs))
+                def _safe_set_ico():
+                    try:
+                        if win.winfo_exists():
+                            win.iconbitmap(ico_abs)
+                    except Exception:
+                        pass
+                win._windows_set_titlebar_icon = _safe_set_ico
+                _safe_set_ico()
+                win.after(250, _safe_set_ico)
+                win.after(600, _safe_set_ico)
                 win.update_idletasks()
                 hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
                 hicon = ctypes.windll.user32.LoadImageW(None, ico_abs, 1, 0, 0, 0x10 | 0x40)
@@ -2066,43 +2463,98 @@ class ITUApp:
             except Exception:
                 pass
 
+        current_adapter = self.config.data["adapter_name"]
+        virtual_kw = (
+            "wi-fi direct", "loopback", "vmware", "virtualbox", "hyper-v",
+            "pangp", "vpn", "tap-windows", "wintun", "wireguard", "tailscale",
+            "zerotier", "bluetooth", "tunnel", "teredo", "isatap", "miniport",
+        )
+        label_to_name = {}
+        display_choices = []
+        current_display = current_adapter
+        for a in (enumerate_adapters() or []):
+            name = (a.get("name") or "").strip()
+            desc = (a.get("description") or "").strip()
+            desc_l = desc.lower()
+            if not name:
+                continue
+            is_saved = (name.lower() == current_adapter.lower())
+            if not is_saved:
+                if a.get("if_type") != IF_TYPE_ETHERNET_CSMACD:
+                    continue
+                if any(kw in desc_l for kw in virtual_kw):
+                    continue
+            label = f"{name} — {desc}" if desc else name
+            if label not in label_to_name:
+                label_to_name[label] = name
+                display_choices.append(label)
+            if is_saved:
+                current_display = label
+
+        if current_display not in display_choices:
+            label_to_name[current_display] = current_adapter
+            display_choices.insert(0, current_display)
+        elif display_choices[0] != current_display:
+            display_choices.remove(current_display)
+            display_choices.insert(0, current_display)
+
         fields = {}
+        ctk.CTkLabel(win, text="Ethernet Adapter:").pack(pady=(10, 0))
+        adapter_cb = ctk.CTkComboBox(win, width=300, values=display_choices)
+        adapter_cb.set(current_display)
+        adapter_cb.pack()
+        fields["adapter_name"] = adapter_cb
+
         schema = [
-            ("Adapter Name:",        "adapter_name"),
-            ("Check Interval (s):",  "check_interval"),
-            ("Startup Delay (s):",   "startup_delay"),
-            ("Log Max (MB):",        "log_max_mb"),
+            ("Check Interval (s, min 3):", "check_interval"),
+            ("Startup Delay (s):",         "startup_delay"),
+            ("Log Max Size (MB):",         "log_max_mb"),
         ]
         for label_text, key in schema:
             ctk.CTkLabel(win, text=label_text).pack(pady=(5, 0))
-            ent = ctk.CTkEntry(win, width=180)
+            ent = ctk.CTkEntry(win, width=200)
             ent.insert(0, str(self.config.data[key]))
             ent.pack()
             fields[key] = ent
 
         auto_var = ctk.BooleanVar(value=self.config.data["auto_start"])
-        ctk.CTkCheckBox(win, text="Start with Windows", variable=auto_var).pack(pady=15)
+        ctk.CTkCheckBox(win, text="Start with Windows", variable=auto_var).pack(pady=(12, 4))
 
-        error_lbl = ctk.CTkLabel(win, text="", text_color="red", wraplength=280)
-        error_lbl.pack(pady=(0, 5))
+        mono_tray_var = ctk.BooleanVar(value=self.config.data.get("monochrome_tray_icon", False))
+        ctk.CTkCheckBox(win, text="Monochrome Tray Icon (Auto Theme)", variable=mono_tray_var).pack(pady=(4, 10))
 
-        def save():
+        error_lbl = ctk.CTkLabel(win, text="", text_color="red", wraplength=320)
+        error_lbl.pack(pady=(0, 4))
+
+        def save(_event=None):
             try:
                 new_data = {}
-                for key in ["adapter_name", "check_interval", "startup_delay", "log_max_mb"]:
+                raw_selected = fields["adapter_name"].get().strip()
+                raw_adapter = label_to_name.get(raw_selected, raw_selected.split(" — ", 1)[0].strip())
+                if not raw_adapter:
+                    raise ValueError("Ethernet Adapter cannot be empty.")
+                new_data["adapter_name"] = raw_adapter
+
+                limits = {
+                    "check_interval": (3, "Check Interval must be at least 3 seconds."),
+                    "startup_delay" : (1, "Startup Delay must be at least 1 second."),
+                    "log_max_mb"    : (1, "Log Max Size must be at least 1 MB."),
+                }
+                for key, (min_v, err_msg) in limits.items():
                     raw = fields[key].get().strip()
-                    if key == "adapter_name":
-                        if not raw:
-                            raise ValueError("Adapter Name boş bırakılamaz.")
-                        new_data[key] = raw
-                    else:
+                    try:
                         val = int(raw)
-                        if val <= 0:
-                            raise ValueError(f"'{key}' pozitif bir tam sayı olmalı.")
-                        new_data[key] = val
+                    except ValueError:
+                        raise ValueError(f"'{key}' must be a whole number.")
+                    if val < min_v:
+                        raise ValueError(err_msg)
+                    new_data[key] = val
+
                 new_data["auto_start"] = auto_var.get()
+                new_data["monochrome_tray_icon"] = mono_tray_var.get()
                 self.config.data.update(new_data)
                 self.config.save()
+                self._apply_tray_icon()
                 self.worker.setup_logging()
                 logging.info(f"Ayarlar güncellendi: {new_data}")
                 threading.Thread(
@@ -2110,17 +2562,22 @@ class ITUApp:
                     args=(new_data["auto_start"],),
                     daemon=True
                 ).start()
-                win.destroy()
+                self._close_settings_win()
             except ValueError as e:
                 error_lbl.configure(text=str(e))
             except OSError as e:
-                error_lbl.configure(text=f"Kaydetme hatası: {e}")
+                error_lbl.configure(text=f"Failed to save settings: {e}")
 
-        ctk.CTkButton(win, text="Save & Apply", command=save, fg_color="green").pack(pady=10)
+        ctk.CTkButton(win, text="Save & Apply", command=save, fg_color="green").pack(pady=8)
+        win.bind("<Escape>", lambda _e: self._close_settings_win())
+        win.bind("<Return>", save)
+        win.lift()
+        win.focus_force()
 
     def hide_dashboard(self):
         self._window_visible = False
         self._stop_ui_loop()
+        self._close_settings_win()
         if self.window:
             self.window.withdraw()
 

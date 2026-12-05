@@ -40,7 +40,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[tkinter_runtime_hook],
-    excludes=[],
+    excludes=['numpy'],
     noarchive=False,
     optimize=0,
 )
