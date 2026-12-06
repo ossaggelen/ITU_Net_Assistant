@@ -8,10 +8,8 @@ import logging
 import sys
 import ctypes
 import struct
-import platform
 import atexit
 from ctypes import wintypes
-from datetime import datetime
 from enum import Enum
 from logging.handlers import RotatingFileHandler
 import customtkinter as ctk
@@ -117,7 +115,6 @@ def find_asset(filename):
                 return os.path.abspath(path)
     return os.path.join(BASE_DIR, filename)
 
-ICON_PATH     = find_asset("icon.png")
 ICON_ICO_PATH = find_asset("icon.ico")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 LOG_PATH      = os.path.join(BASE_DIR, "ITU_Net_Assistant.log")
@@ -174,7 +171,6 @@ def _log_thread_exception(args):
 
 sys.excepthook       = _log_unhandled
 threading.excepthook = _log_thread_exception
-setup_logging()
 
 def _one_line(text, limit=1000):
     """Cok satirli komut ciktilarini tek log satirina indirger."""
@@ -293,8 +289,6 @@ def configure_hotspot_registry():
                     break
     except Exception:
         pass
-
-configure_hotspot_registry()
 
 try:
     _advapi32 = ctypes.windll.advapi32
@@ -692,13 +686,13 @@ def get_wifi_interface_info():
         _wlanapi.WlanCloseHandle(h, None)
         return None
 
-def check_wlan_security_event_stopped():
+def get_latest_wlan_security_event():
     """
     Microsoft-Windows-WLAN-AutoConfig/Operational logundan son hosted network olayini okur (~1 ms).
-    Eger son olay 11004 (Wireless security stopped) veya 8008 ise True doner.
+    Donus: (is_stopped: bool, record_id: str | None)
     """
     if not _wevtapi:
-        return False
+        return False, None
     query_str = "*[System[(EventID=11004 or EventID=11005 or EventID=8006 or EventID=8008)]]"
     EvtQueryChannelPath = 0x1
     EvtQueryReverseDirection = 0x200
@@ -709,12 +703,12 @@ def check_wlan_security_event_stopped():
         EvtQueryChannelPath | EvtQueryReverseDirection
     )
     if not hQuery:
-        return False
+        return False, None
     try:
         hEvents = (ctypes.c_void_p * 1)()
         returned = wintypes.DWORD()
         if not _wevtapi.EvtNext(hQuery, 1, hEvents, 500, 0, ctypes.byref(returned)) or returned.value == 0:
-            return False
+            return False, None
         hEvent = hEvents[0]
         try:
             buf_size = wintypes.DWORD(4096)
@@ -724,14 +718,16 @@ def check_wlan_security_event_stopped():
             EvtRenderEventXml = 1
             if _wevtapi.EvtRender(None, hEvent, EvtRenderEventXml, buf_size.value * 2, xml_buf, ctypes.byref(buf_used), ctypes.byref(prop_count)):
                 xml = xml_buf.value
-                if "<EventID>11004</EventID>" in xml or "<EventID>8008</EventID>" in xml:
-                    return True
-                return False
+                record_id = None
+                if "<EventRecordID>" in xml and "</EventRecordID>" in xml:
+                    record_id = xml.split("<EventRecordID>", 1)[1].split("</EventRecordID>", 1)[0].strip()
+                is_stopped = ("<EventID>11004</EventID>" in xml or "<EventID>8008</EventID>" in xml)
+                return is_stopped, record_id
         finally:
             _wevtapi.EvtClose(hEvent)
     finally:
         _wevtapi.EvtClose(hQuery)
-    return False
+    return False, None
 
 # ==============================================================================
 # 5. CONFIG
@@ -760,12 +756,17 @@ class Config:
                 if not isinstance(data, dict):
                     raise ValueError("Settings must be a JSON object")
                 merged = {**self.defaults, **data}
-                for key in ("check_interval", "startup_delay", "log_max_mb"):
+                bounds = {
+                    "check_interval": (3, 300),
+                    "startup_delay" : (1, 120),
+                    "log_max_mb"    : (1, 100),
+                }
+                for key, (min_v, max_v) in bounds.items():
                     value = merged.get(key)
-                    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    if isinstance(value, bool) or not isinstance(value, int):
                         merged[key] = self.defaults[key]
-                if merged["check_interval"] < 3:
-                    merged["check_interval"] = 3
+                    else:
+                        merged[key] = max(min_v, min(max_v, value))
                 if not isinstance(merged.get("adapter_name"), str) or not merged["adapter_name"].strip():
                     merged["adapter_name"] = self.defaults["adapter_name"]
                 bool_keys = (
@@ -796,9 +797,8 @@ class Config:
 # 6. NETWORK WORKER
 # ==============================================================================
 class NetworkWorker:
-    HOTSPOT_ON_INTERVAL        = 15  # Hotspot 'On' iken sıfır-süreç (C-API + DNS soket) sağlık kontrol periyodu
-    HOTSPOT_OFF_INTERVAL       = 10  # Hotspot kapalıyken veya bilinmiyorken kontrol periyodu
-    HOTSPOT_RETRY_INTERVAL     = 10
+    HOTSPOT_ON_INTERVAL              = 15    # Hotspot 'On' iken sıfır-süreç (C-API + DNS soket) sağlık kontrol periyodu
+    HOTSPOT_OFF_INTERVAL             = 10    # Hotspot kapalıyken veya bilinmiyorken kontrol periyodu
     HOTSPOT_MAX_BACKOFF              = 1800  # Hata sürdükçe bekleme 30s,60s,120s... şeklinde artar, en fazla 30 dk
     HOTSPOT_SHARING_FAIL_LIMIT       = 2     # Kaç ardışık paylaşım/DNS hatasında hotspot yeniden başlatılsın
     HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS = 5     # Sağlıklı duruma hiç geçemeden üst üste en fazla kaç deneme yapılsın (sonrasında devre kesici)
@@ -829,23 +829,25 @@ class NetworkWorker:
     def __init__(self, config):
         self.config = config
 
-        self._running    = threading.Event()
+        self._running            = threading.Event()
         self._running.set()
-        self._stop_event = threading.Event()
-        self._active     = threading.Event()
+        self._stop_event         = threading.Event()
+        self._wake_event         = threading.Event()
+        self._mid_adapter_toggle = threading.Event()
+        self._active             = threading.Event()
         any_enabled = any(self.config.data.get(k, False) for k in self.MODULE_KEYS)
         if any_enabled:
             self._active.set()
 
-        self._reset_lock   = threading.Lock()
-        self._hotspot_lock = threading.Lock()
+        self._reset_lock        = threading.Lock()
+        self._hotspot_lock      = threading.Lock()
+        self._wifi_recover_lock = threading.Lock()
 
         self._status      = Status.INITIALIZING if any_enabled else Status.PAUSED
         self._status_lock = threading.Lock()
 
         # Hotspot
         self._hotspot_last_check           = 0.0
-        self._hotspot_failures             = 0
         self._hotspot_backoff_until        = 0.0
         self._hotspot_last_state           = None
         self._wifi_hw_present              = None
@@ -853,20 +855,19 @@ class NetworkWorker:
         self._hotspot_sharing_failures     = 0
         self._hotspot_dns_verified         = False
         self._hotspot_unverified_restarted = False
-        self._hotspot_transition_streak    = 0
         self._hotspot_restart_streak        = 0
         self._hotspot_last_restart_ok       = 0.0
         self._hotspot_healthy_since_restart = False
         self._hotspot_unhealthy_attempts    = 0
         self._hotspot_circuit_open          = False
-        self._hotspot_idle_since            = None
-        self._hotspot_idle_restarts        = 0
         self._log_throttle                 = {}
-        self._last_tick_wall               = time.time()
         self._hotspot_virtual_ip           = None
-        self._wifi_last_seen_networks      = -1
         self._wifi_dead_streak             = 0
+        self._wifi_recover_cooldown_until  = 0.0
+        self._wifi_recover_attempts        = 0
+        self._last_wifi_adapter_name       = None
         self._hotspot_security_stopped_since = None
+        self._handled_wlan_evt_id          = None
         self._evt_last_check               = 0.0
         self._sleep_guard_last_check       = 0.0
         self._wlan_h                       = None   # Önbelleğe alınmış WLAN istemci handle'ı
@@ -876,7 +877,6 @@ class NetworkWorker:
         self._consecutive_failures = 0
         self._first_failure_at     = None
         self._grace_until          = 0.0
-        self._grace_reason         = ""
         self._reset_streak         = 0
         self._next_reset_allowed   = 0.0
         self._backoff_logged       = False
@@ -916,13 +916,34 @@ class NetworkWorker:
         else:
             self._running.clear()
             self._stop_event.set()
+            self._wake_event.set()
+
+    def wake(self):
+        """Ana izleme döngüsünü bekleme süresini doldurmadan hemen uyandırır."""
+        self._wake_event.set()
+
+    def on_adapter_changed(self):
+        """Settings'te izlenen Ethernet adaptörü değiştiğinde eski bağlantı sayaçlarını sıfırlar."""
+        self._last_adapter_ip        = None
+        self._consecutive_failures   = 0
+        self._first_failure_at       = None
+        self._cable_unplugged_logged = False
+        self._reset_streak           = 0
+        self._next_reset_allowed     = 0.0
+        self._backoff_logged         = False
+        self._healthy_since          = None
 
     def setup_logging(self):
         setup_logging(self.config.data["log_max_mb"])
 
-    def _set_grace(self, reason):
-        self._grace_until  = time.time() + self.POST_ACTION_GRACE
-        self._grace_reason = reason
+    def _set_grace(self, _reason=None):
+        self._grace_until = time.time() + self.POST_ACTION_GRACE
+
+    def _baseline_wlan_security_event(self):
+        """Mevcut son WLAN olay kimliğini referans alır; eski 11004/8008 kayıtlarının tekrar restart tetiklemesini önler."""
+        _, rec_id = get_latest_wlan_security_event()
+        self._handled_wlan_evt_id = rec_id if rec_id is not None else ""
+        self._hotspot_security_stopped_since = None
 
     def get_adapter_info(self, adapter_name=None, adapters=None):
         """Donus: (is_up: bool, ip_address: str | None)"""
@@ -1275,8 +1296,6 @@ class NetworkWorker:
                 # Bağlantıyı asla kesme ve reset atma!
                 self._wifi_dead_streak = 0
                 self._hotspot_security_stopped_since = None
-                self._hotspot_idle_since    = None
-                self._hotspot_idle_restarts = 0
                 if self.config.data.get("wifi_sleep_guard", True):
                     self._keepalive_and_check_wifi_radio()
                 return True, False, "OK"
@@ -1287,30 +1306,23 @@ class NetworkWorker:
                 if not radio_ok:
                     return False, True, radio_err
 
-            # 1b) Sessiz bozulma koruması: Windows "On" diyor, IP/DNS sağlıklı ama uzun süredir hiç istemci yok.
-            #     İstemci olmadığı için yenilemek kimseyi kesmez; bekleme 15dk, 30dk, 60dk... (en fazla 4 saat) artar.
-            now_i = time.time()
-            if self._hotspot_idle_since is None:
-                self._hotspot_idle_since = now_i
-            else:
-                limit = min(15 * 60 * (2 ** self._hotspot_idle_restarts), 4 * 3600)
-                if now_i - self._hotspot_idle_since >= limit:
-                    mins = int((now_i - self._hotspot_idle_since) // 60)
-                    self._hotspot_idle_restarts += 1
-                    self._hotspot_idle_since = now_i
-                    return False, True, f"{mins} dakikadır hiç istemci bağlanmadı (sessiz bozulma ihtimaline karşı tazeleniyor)"
-
             # 2) WLAN-AutoConfig logunda 'Wireless security stopped' (11004 / 8008) takılması kontrolü
             #    Olay günlüğü sorgusu EventLog servisinde iş yaptığı için 60 sn'de bir yapılır.
+            #    Yalnızca Hotspot açıldıktan sonra oluşan yeni bir olay için ve her RecordID başına en fazla 1 kez tetiklenir.
             now = time.time()
             if now - self._evt_last_check >= 60:
                 self._evt_last_check = now
-                if check_wlan_security_event_stopped():
+                evt_stopped, evt_rec_id = get_latest_wlan_security_event()
+                if self._handled_wlan_evt_id is None:
+                    self._handled_wlan_evt_id = evt_rec_id if evt_rec_id is not None else ""
+                    self._hotspot_security_stopped_since = None
+                elif evt_stopped and evt_rec_id and evt_rec_id != self._handled_wlan_evt_id:
                     if self._hotspot_security_stopped_since is None:
                         self._hotspot_security_stopped_since = now
                     elif now - self._hotspot_security_stopped_since >= 25:
+                        self._handled_wlan_evt_id = evt_rec_id
                         self._hotspot_security_stopped_since = None
-                        return False, True, "Wi-Fi Direct güvenlik motoru durdu (Event 11004 / WPA2 kilitlendi)"
+                        return False, True, f"Wi-Fi Direct güvenlik motoru durdu (Event 11004/8008, RecordID={evt_rec_id})"
                 else:
                     self._hotspot_security_stopped_since = None
 
@@ -1350,9 +1362,7 @@ class NetworkWorker:
     def reset_hotspot_circuit(self):
         self._hotspot_circuit_open          = False
         self._hotspot_unhealthy_attempts    = 0
-        self._hotspot_failures              = 0
         self._hotspot_restart_streak        = 0
-        self._hotspot_transition_streak     = 0
         self._hotspot_healthy_since_restart = False
         self._hotspot_backoff_until         = 0.0
         self._hotspot_last_check            = 0.0
@@ -1377,8 +1387,6 @@ class NetworkWorker:
         if self._hotspot_last_state != "On":
             logging.info(f"Mobil Etkin Nokta (Hotspot) aktif ve internet paylaşımı sağlıklı (Gateway: {self._hotspot_virtual_ip}).")
         self._hotspot_last_state            = "On"
-        self._hotspot_failures              = 0
-        self._hotspot_transition_streak     = 0
         self._hotspot_unhealthy_attempts    = 0
         self._hotspot_circuit_open          = False
         self._hotspot_backoff_until         = 0.0
@@ -1436,9 +1444,13 @@ class NetworkWorker:
         logging.warning(f"{reason} -> '{wname}' Wi-Fi adaptörü yeniden başlatılıyor (son çare)...")
         try:
             self._stop_hotspot_ps()
-            run_cmd(["netsh", "interface", "set", "interface", wname, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-disable-stuck")
-            time.sleep(2.5)
-            run_cmd(["netsh", "interface", "set", "interface", wname, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-enable-stuck")
+            self._mid_adapter_toggle.set()
+            try:
+                run_cmd(["netsh", "interface", "set", "interface", wname, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-disable-stuck")
+                time.sleep(2.5)
+                run_cmd(["netsh", "interface", "set", "interface", wname, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-enable-stuck")
+            finally:
+                self._mid_adapter_toggle.clear()
             # Fiziksel Wi-Fi adaptörü tekrar görünene kadar bekle (kendi resetimiz false-positive yaratmasın)
             for _ in range(16):
                 time.sleep(0.5)
@@ -1547,8 +1559,8 @@ class NetworkWorker:
 
     def _maintain_wifi_independent(self, adapters=None):
         """
-        Auto Hotspot Monitor kapalıyken bile Auto Wi-Fi Recovery ve Wi-Fi D0 Sleep Guard
-        modüllerinin birbirinden bağımsız çalışmasını sağlar.
+        Auto Hotspot Monitor kapalıyken, Hotspot devre kesicisi açıkken veya Ethernet bağlı değilken
+        Auto Wi-Fi Recovery ve Wi-Fi D0 Sleep Guard modüllerinin bağımsız çalışmasını sağlar.
         """
         want_recovery = self.config.data.get("auto_wifi_recovery", True)
         want_guard    = self.config.data.get("wifi_sleep_guard", True)
@@ -1557,28 +1569,38 @@ class NetworkWorker:
         if adapters is None:
             adapters = enumerate_adapters()
         wifi = self.has_wifi_hardware(adapters=adapters)
+        if wifi:
+            self.get_wifi_adapter_name(adapters=adapters)
+            self._wifi_recover_attempts = 0
         if wifi != self._wifi_hw_present:
             if wifi:
                 logging.info("Kullanılabilir Wi-Fi bağdaştırıcısı algılandı.")
             else:
                 logging.warning("Kullanılabilir Wi-Fi bağdaştırıcısı bulunamadı (devre dışı veya Kod 10 hatası).")
-                if want_recovery:
-                    self.recover_wifi_hardware()
             self._wifi_hw_present = wifi
-        if not wifi or not want_guard:
+        if not wifi:
+            if want_recovery:
+                self._trigger_wifi_recovery()
+            return
+        if not want_guard:
             return
         now = time.time()
         if now - self._sleep_guard_last_check >= self.HOTSPOT_ON_INTERVAL:
             self._sleep_guard_last_check = now
-            self._keepalive_and_check_wifi_radio()
+            radio_ok, radio_err = self._keepalive_and_check_wifi_radio()
+            if not radio_ok:
+                self._log_throttled("wifi_radio_dead", logging.WARNING, f"Wi-Fi radyo sağlık hatası: {radio_err}", every=120)
+                if want_recovery:
+                    self._trigger_wifi_recovery(reason=radio_err)
 
     def manage_hotspot(self, force=False, adapters=None, wait=False):
         if not force and not self.config.data.get("auto_hotspot_manage", True):
             self._maintain_wifi_independent(adapters=adapters)
             return
 
-        # Devre kesici açıksa (Windows ICS/IPNAT kilitli), manuel müdahale/restart gelene kadar hiçbir şey yapma
+        # Devre kesici açıksa (Windows ICS/IPNAT kilitli), Hotspot denemelerini duraklat ama Wi-Fi modüllerini sürdür
         if not force and self._hotspot_circuit_open:
+            self._maintain_wifi_independent(adapters=adapters)
             return
 
         # Arka planda zaten bir Hotspot/Wi-Fi kurtarma işlemi sürüyorsa Wi-Fi durumuna dokunma (kendi resetimizi hata sanma)
@@ -1589,16 +1611,19 @@ class NetworkWorker:
         if adapters is None:
             adapters = enumerate_adapters()
         wifi = self.has_wifi_hardware(adapters=adapters)
+        if wifi:
+            self.get_wifi_adapter_name(adapters=adapters)
+            self._wifi_recover_attempts = 0
         if wifi != self._wifi_hw_present:
             if wifi:
                 logging.info("Kullanılabilir Wi-Fi bağdaştırıcısı algılandı. Hotspot yönetimi devrede.")
                 self.reset_hotspot_circuit()
             else:
                 logging.warning("Kullanılabilir Wi-Fi bağdaştırıcısı bulunamadı (devre dışı veya Kod 10 hatası). Hotspot atlandı.")
-                if self.config.data.get("auto_wifi_recovery", True):
-                    self.recover_wifi_hardware()
             self._wifi_hw_present = wifi
         if not wifi:
+            if self.config.data.get("auto_wifi_recovery", True):
+                self._trigger_wifi_recovery()
             return
 
         if not force and now < self._hotspot_backoff_until:
@@ -1733,11 +1758,11 @@ class NetworkWorker:
                     d = self._hotspot_backoff_delay(self._hotspot_restart_streak - 1)
                     self._hotspot_backoff_until = nowt + d
                     logging.warning(f"Hotspot kısa sürede tekrar bozuldu ({attempt}/{self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS}. deneme). Sonraki otomatik kontrol en erken {d}s sonra.")
+                self._baseline_wlan_security_event()
                 self._set_grace("hotspot başlatıldı")
             elif "START_ABORTED" in tokens:
                 self._hotspot_last_state            = "Off"
                 self._hotspot_healthy_since_restart = False
-                self._hotspot_failures             += 1
                 if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
                     self._trip_hotspot_circuit()
                 else:
@@ -1750,8 +1775,6 @@ class NetworkWorker:
             elif "IN_TRANSITION" in tokens:
                 self._hotspot_last_state            = "Off"
                 self._hotspot_healthy_since_restart = False
-                self._hotspot_failures             += 1
-                self._hotspot_transition_streak    += 1
                 if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
                     self._trip_hotspot_circuit()
                 else:
@@ -1764,7 +1787,6 @@ class NetworkWorker:
             else:
                 self._hotspot_last_state            = "Off"
                 self._hotspot_healthy_since_restart = False
-                self._hotspot_failures             += 1
                 if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
                     self._trip_hotspot_circuit()
                 else:
@@ -1778,7 +1800,6 @@ class NetworkWorker:
         except Exception as e:
             self._hotspot_last_state            = "Off"
             self._hotspot_healthy_since_restart = False
-            self._hotspot_failures             += 1
             if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
                 self._trip_hotspot_circuit()
             else:
@@ -1846,9 +1867,13 @@ class NetworkWorker:
             logging.warning(f"Bağlantı kesildi. '{adapter}' adaptörü resetleniyor ({trigger})...")
 
             try:
-                run_cmd(["netsh", "interface", "set", "interface", adapter, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-disable")
-                time.sleep(2)
-                run_cmd(["netsh", "interface", "set", "interface", adapter, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-enable")
+                self._mid_adapter_toggle.set()
+                try:
+                    run_cmd(["netsh", "interface", "set", "interface", adapter, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-disable")
+                    time.sleep(2)
+                    run_cmd(["netsh", "interface", "set", "interface", adapter, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-enable")
+                finally:
+                    self._mid_adapter_toggle.clear()
             except Exception as e:
                 logging.error(f"Adaptör reset komutu başarısız oldu: {e}")
                 # Güvenlik: Kartın devre dışı kalmasını önlemek için kurtarma amaçlı tekrar enable dene
@@ -1890,27 +1915,68 @@ class NetworkWorker:
             finally:
                 self._reset_lock.release()
 
-        if restored:
+        if restored and self.is_active and self.config.data.get("auto_hotspot_manage", True):
             if self._hotspot_last_state == "On":
                 self._hotspot_needs_restart = f"'{adapter}' adaptörü resetlendi (ICS köprüsü tazeleme)"
             self.reset_hotspot_circuit()
             self.manage_hotspot(force=True)
 
-    def get_wifi_adapter_name(self):
+    def get_wifi_adapter_name(self, adapters=None):
         """Fiziksel Wi-Fi bağdaştırıcısının Windows arayüz adını döndürür (Wi-Fi Direct sanal adaptörlerini hariç tutar)."""
-        adapters = enumerate_adapters()
+        if adapters is None:
+            adapters = enumerate_adapters()
         if adapters:
             for a in adapters:
                 if a.get("if_type") == IF_TYPE_IEEE80211 and "wi-fi direct" not in (a.get("description") or "").lower():
-                    return a.get("name")
-        return "Wi-Fi"
+                    name = a.get("name")
+                    if name:
+                        self._last_wifi_adapter_name = name
+                        return name
+        return self._last_wifi_adapter_name or "Wi-Fi"
 
-    def recover_wifi_hardware(self):
-        """Wi-Fi bağdaştırıcısı devre dışı kaldığında veya kilitlendiğinde arayüzü yeniden açmayı dener."""
+    def _trigger_wifi_recovery(self, reason=None):
+        """Wi-Fi kurtarmayı bekleme süresi (cooldown) ile arka plan thread'inde başlatır; ana döngüyü bloklamaz."""
+        now = time.time()
+        if now < self._wifi_recover_cooldown_until:
+            return
+        if not self._wifi_recover_lock.acquire(blocking=False):
+            return
+        self._wifi_recover_attempts += 1
+        delay = min(60 * (2 ** min(self._wifi_recover_attempts - 1, 3)), 300)
+        self._wifi_recover_cooldown_until = now + delay
+        def _work():
+            try:
+                self.recover_wifi_hardware(reason=reason)
+            finally:
+                self._wifi_recover_lock.release()
+        try:
+            threading.Thread(target=_work, daemon=True).start()
+        except Exception:
+            self._wifi_recover_lock.release()
+
+    def recover_wifi_hardware(self, reason=None):
+        """Wi-Fi bağdaştırıcısı devre dışı kaldığında veya Kod 10 hatasına düştüğünde netsh ve gerekirse pnputil ile kurtarmayı dener."""
         try:
             wifi_name = self.get_wifi_adapter_name() or "Wi-Fi"
-            logging.warning(f"Otomatik Wi-Fi kurtarma devrede: '{wifi_name}' arayüzü etkinleştiriliyor...")
-            run_cmd(["netsh", "interface", "set", "interface", wifi_name, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-recover")
+            extra = f" ({reason})" if reason else ""
+            logging.warning(f"Otomatik Wi-Fi kurtarma devrede{extra}: '{wifi_name}' arayüzü etkinleştiriliyor...")
+            res = run_cmd(["netsh", "interface", "set", "interface", wifi_name, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-recover")
+            if res.returncode != 0:
+                # Kod 10 / sürücü çökmesinde netsh arayüzü göremeyebilir -> sorunlu Wi-Fi PnP aygıtını yeniden başlatmayı dene
+                ps_pnp = (
+                    "$devs = Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | "
+                    "Where-Object { $_.Status -ne 'OK' -and $_.FriendlyName -match 'Wi-Fi|WiFi|Wireless|802\\.11' -and $_.FriendlyName -notmatch 'Direct' }; "
+                    "foreach ($d in $devs) { pnputil /restart-device $d.InstanceId | Out-Null; Write-Output $d.FriendlyName }"
+                )
+                r2 = run_cmd(
+                    ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive",
+                     "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                     "-Command", ps_pnp],
+                    timeout=20, label="pnputil-wifi-recover",
+                )
+                restarted = _one_line(r2.stdout)
+                if restarted:
+                    logging.info(f"PnP Wi-Fi aygıtı yeniden başlatıldı: {restarted}")
         except Exception as e:
             logging.error(f"Wi-Fi otomatik kurtarma başarısız: {e}")
 
@@ -1923,12 +1989,17 @@ class NetworkWorker:
         try:
             logging.warning(f"'{wifi_name}' Wi-Fi adaptörü manuel olarak yeniden başlatılıyor...")
             self._stop_hotspot_ps()
-            run_cmd(["netsh", "interface", "set", "interface", wifi_name, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-disable")
-            time.sleep(2)
-            run_cmd(["netsh", "interface", "set", "interface", wifi_name, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-enable")
+            self._mid_adapter_toggle.set()
+            try:
+                run_cmd(["netsh", "interface", "set", "interface", wifi_name, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-disable")
+                time.sleep(2)
+                run_cmd(["netsh", "interface", "set", "interface", wifi_name, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-enable")
+            finally:
+                self._mid_adapter_toggle.clear()
             logging.info(f"'{wifi_name}' Wi-Fi adaptörü başarıyla yeniden başlatıldı.")
             self.reset_hotspot_circuit()
-            self.manage_hotspot(force=True)
+            if self.is_active and self.config.data.get("auto_hotspot_manage", True):
+                self.manage_hotspot(force=True)
         except Exception as e:
             logging.error(f"Wi-Fi adaptör reset hatası: {e}")
             try:
@@ -1962,11 +2033,12 @@ class NetworkWorker:
         if not is_up:
             self.status = Status.NO_CABLE
             if not self._cable_unplugged_logged:
-                logging.info(f"Ethernet kablosu takılı değil veya '{adapter}' devre dışı. Onarım ve hotspot duraklatıldı.")
+                logging.info(f"Ethernet kablosu takılı değil veya '{adapter}' devre dışı. Ethernet onarımı ve hotspot duraklatıldı.")
                 self._cable_unplugged_logged = True
             self._consecutive_failures = 0
             self._first_failure_at     = None
             self._healthy_since        = None
+            self._maintain_wifi_independent(adapters=adapters)
             return
 
         if self._cable_unplugged_logged:
@@ -1995,9 +2067,21 @@ class NetworkWorker:
         self._healthy_since = None
         if self._first_failure_at is None:
             self._first_failure_at = now
+        self._maintain_wifi_independent(adapters=adapters)
 
         if now < self._grace_until:
             # Koruma suresinde log basma
+            return
+
+        if not self.config.data.get("auto_ethernet_repair", True):
+            self._consecutive_failures = 0
+            diag, _ = self._diagnose_failure(adapter, adapters=adapters)
+            self._log_throttled(
+                "eth_nofail",
+                logging.WARNING,
+                f"İnternet bağlantısı yok (Auto Ethernet Repair kapalı). Durum: {diag}",
+                every=120,
+            )
             return
 
         self._consecutive_failures += 1
@@ -2047,19 +2131,24 @@ class NetworkWorker:
 
         while self._running.is_set():
             try:
-                now_wall = time.time()
-                gap = now_wall - self._last_tick_wall
-                self._last_tick_wall = now_wall
-                if gap > max(40, self.config.data["check_interval"] * 4):
-                    logging.warning(f"Sistem uykudan/bekleme modundan döndü (~{int(gap)}s kesinti). Hotspot ve ağ durumu yeniden doğrulanacak.")
-                    self.reset_hotspot_circuit()
-                    self._hotspot_dns_verified = False
-                    self._set_grace("uykudan dönüş")
                 self._monitor_tick()
             except Exception as e:
                 logging.exception(f"İzleme döngüsünde beklenmeyen hata: {e}")
 
-            self._stop_event.wait(timeout=self.config.data["check_interval"])
+            interval = self.config.data["check_interval"]
+            sleep_start = time.time()
+            woken = self._wake_event.wait(timeout=interval)
+            if self._stop_event.is_set():
+                break
+            if woken:
+                self._wake_event.clear()
+                continue
+            gap = time.time() - sleep_start
+            if gap > max(40, interval * 4):
+                logging.warning(f"Sistem uykudan/bekleme modundan döndü (~{int(gap)}s kesinti). Hotspot ve ağ durumu yeniden doğrulanacak.")
+                self.reset_hotspot_circuit()
+                self._hotspot_dns_verified = False
+                self._set_grace("uykudan dönüş")
 
         self._close_wlan_handle()
         logging.info("=== İZLEME DURDURULDU ===")
@@ -2150,9 +2239,6 @@ class ITUApp:
             threading.Thread(
                 target=self.worker.restart_hotspot, args=("Manual restart from system tray",), daemon=True
             ).start()
-
-    def _tray_force_reset(self, *_):
-        self._tray_reset_eth()
 
     def _tray_exit(self, *_):
         self.exit_app()
@@ -2434,7 +2520,12 @@ class ITUApp:
 
         # Tüm modüller kapalıysa sistemi pasife al; en az biri açıksa aktif et
         any_enabled = any(self.config.data.get(k, False) for k in NetworkWorker.MODULE_KEYS)
+        was_active = self.worker.is_active
         self.worker.is_active = any_enabled
+        if any_enabled and not was_active:
+            if self.worker.status == Status.PAUSED:
+                self.worker.status = Status.INITIALIZING
+            self.worker.wake()
         self._refresh_status_label()
 
     def _start_ui_loop(self):
@@ -2454,7 +2545,7 @@ class ITUApp:
             return
         any_enabled = any(self.config.data.get(k, False) for k in NetworkWorker.MODULE_KEYS)
         if not self.worker.is_active or not any_enabled:
-            status_text = "Status: Passive (All Modules Off)" if not any_enabled else "Status: Passive (Deactivated)"
+            status_text = "Status: Passive (All Modules Off)"
             color = "gray"
         else:
             status    = self.worker.status
@@ -2519,7 +2610,10 @@ class ITUApp:
         if self._action_busy:
             return
         self.worker.reset_hotspot_circuit()
+        was_active = self.worker.is_active
         self.worker.is_active = True
+        if not was_active or self.worker.status == Status.PAUSED:
+            self.worker.status = Status.INITIALIZING
         for key, var in self._module_vars.items():
             var.set(True)
             self.config.data[key] = True
@@ -2527,6 +2621,7 @@ class ITUApp:
             self.config.save()
         except Exception:
             pass
+        self.worker.wake()
         self._refresh_status_label()
 
     def handle_deact(self):
@@ -2574,9 +2669,6 @@ class ITUApp:
             finally:
                 self._ui_call(lambda: self._on_action_finished(self.btn_restart_hotspot, "Restart Mobile Hotspot"))
         threading.Thread(target=work, daemon=True).start()
-
-    def handle_reset(self):
-        self.handle_reset_ethernet()
 
     def handle_open_logs(self):
         try:
@@ -2724,32 +2816,46 @@ class ITUApp:
                 new_data["adapter_name"] = raw_adapter
 
                 limits = {
-                    "check_interval": (3, "Check Interval must be at least 3 seconds."),
-                    "startup_delay" : (1, "Startup Delay must be at least 1 second."),
-                    "log_max_mb"    : (1, "Log Max Size must be at least 1 MB."),
+                    "check_interval": (3, 300, "Check Interval must be between 3 and 300 seconds."),
+                    "startup_delay" : (1, 120, "Startup Delay must be between 1 and 120 seconds."),
+                    "log_max_mb"    : (1, 100, "Log Max Size must be between 1 and 100 MB."),
                 }
-                for key, (min_v, err_msg) in limits.items():
+                for key, (min_v, max_v, err_msg) in limits.items():
                     raw = fields[key].get().strip()
                     try:
                         val = int(raw)
                     except ValueError:
                         raise ValueError(f"'{key}' must be a whole number.")
-                    if val < min_v:
+                    if val < min_v or val > max_v:
                         raise ValueError(err_msg)
                     new_data[key] = val
 
                 new_data["auto_start"] = auto_var.get()
                 new_data["monochrome_tray_icon"] = mono_tray_var.get()
+
+                old_adapter    = self.config.data.get("adapter_name", "")
+                old_interval   = self.config.data.get("check_interval")
+                old_log_mb     = self.config.data.get("log_max_mb")
+                old_auto_start = self.config.data.get("auto_start")
+
                 self.config.data.update(new_data)
                 self.config.save()
                 self._apply_tray_icon()
-                self.worker.setup_logging()
+
+                if new_data["log_max_mb"] != old_log_mb:
+                    self.worker.setup_logging()
+                if new_data["adapter_name"].lower() != old_adapter.lower():
+                    self.worker.on_adapter_changed()
+                if new_data["adapter_name"].lower() != old_adapter.lower() or new_data["check_interval"] != old_interval:
+                    self.worker.wake()
+
                 logging.info(f"Ayarlar güncellendi: {new_data}")
-                threading.Thread(
-                    target=self.manage_task_scheduler,
-                    args=(new_data["auto_start"],),
-                    daemon=True
-                ).start()
+                if new_data["auto_start"] != old_auto_start:
+                    threading.Thread(
+                        target=self.manage_task_scheduler,
+                        args=(new_data["auto_start"],),
+                        daemon=True
+                    ).start()
                 self._close_settings_win()
             except ValueError as e:
                 error_lbl.configure(text=str(e))
@@ -2772,6 +2878,11 @@ class ITUApp:
     def exit_app(self, *_):
         logging.info("Çıkış yapılıyor...")
         self.worker.running = False
+        # Adaptör tam disable -> enable arasındaysa kartın devre dışı kalmaması için kısa süre bekle
+        if self.worker._mid_adapter_toggle.is_set():
+            deadline = time.time() + 6.0
+            while self.worker._mid_adapter_toggle.is_set() and time.time() < deadline:
+                time.sleep(0.1)
         self.tray_icon.stop()
         if self.window:
             if threading.current_thread() is threading.main_thread():
@@ -2803,12 +2914,13 @@ def log_startup_banner(config):
 # ENTRY POINT
 # ==============================================================================
 if __name__ == "__main__":
+    if not check_single_instance():
+        sys.exit()
+
     config = Config()
     setup_logging(config.data["log_max_mb"])
     log_startup_banner(config)
-
-    if not check_single_instance():
-        sys.exit()
+    configure_hotspot_registry()
 
     atexit.register(lambda: logging.info("Program kapandı."))
 
