@@ -321,12 +321,15 @@ try:
 except Exception:
     _advapi32 = None
 
-SC_MANAGER_CONNECT   = 0x0001
-SERVICE_QUERY_STATUS = 0x0004
-SERVICE_RUNNING      = 4
+SC_MANAGER_CONNECT    = 0x0001
+SERVICE_QUERY_STATUS  = 0x0004
+SERVICE_STOPPED       = 1
+SERVICE_START_PENDING = 2
+SERVICE_STOP_PENDING  = 3
+SERVICE_RUNNING       = 4
 
-def is_service_running(service_name):
-    """Windows servisinin RUNNING (4) durumunda olup olmadigini C-API ile (<0.05ms, 0 process) sorgular."""
+def get_service_status(service_name):
+    """Windows servisinin (dwCurrentState, dwWin32ExitCode) bilgisini C-API ile (<0.05ms, 0 process) sorgular."""
     if not _advapi32:
         return None
     scm = _advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
@@ -340,11 +343,18 @@ def is_service_running(service_name):
             status = _SERVICE_STATUS()
             if not _advapi32.QueryServiceStatus(svc, ctypes.byref(status)):
                 return None
-            return status.dwCurrentState == SERVICE_RUNNING
+            return int(status.dwCurrentState), int(status.dwWin32ExitCode)
         finally:
             _advapi32.CloseServiceHandle(svc)
     finally:
         _advapi32.CloseServiceHandle(scm)
+
+def is_service_running(service_name):
+    """Windows servisinin RUNNING (4) durumunda olup olmadigini C-API ile (<0.05ms, 0 process) sorgular."""
+    st = get_service_status(service_name)
+    if st is None:
+        return None
+    return st[0] == SERVICE_RUNNING
 
 # ==============================================================================
 # 4.2 WINDOWS NETWORK IPHLPAPI DEFINITIONS
@@ -789,8 +799,9 @@ class NetworkWorker:
     HOTSPOT_ON_INTERVAL        = 15  # Hotspot 'On' iken sıfır-süreç (C-API + DNS soket) sağlık kontrol periyodu
     HOTSPOT_OFF_INTERVAL       = 10  # Hotspot kapalıyken veya bilinmiyorken kontrol periyodu
     HOTSPOT_RETRY_INTERVAL     = 10
-    HOTSPOT_MAX_BACKOFF        = 1800  # Hata sürdükçe bekleme 30s,60s,120s... şeklinde artar, en fazla 30 dk
-    HOTSPOT_SHARING_FAIL_LIMIT = 2   # Kaç ardışık paylaşım/DNS hatasında hotspot yeniden başlatılsın
+    HOTSPOT_MAX_BACKOFF              = 1800  # Hata sürdükçe bekleme 30s,60s,120s... şeklinde artar, en fazla 30 dk
+    HOTSPOT_SHARING_FAIL_LIMIT       = 2     # Kaç ardışık paylaşım/DNS hatasında hotspot yeniden başlatılsın
+    HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS = 5     # Sağlıklı duruma hiç geçemeden üst üste en fazla kaç deneme yapılsın (sonrasında devre kesici)
 
     FAILS_BEFORE_RESET          = 3
     FAILS_BEFORE_RESET_GW_ALIVE = 5  # Gateway yanıt veriyorsa (kart/kablo canlıysa) yanlış reseti önlemek için daha yüksek eşik
@@ -843,10 +854,12 @@ class NetworkWorker:
         self._hotspot_dns_verified         = False
         self._hotspot_unverified_restarted = False
         self._hotspot_transition_streak    = 0
-        self._hotspot_restart_streak       = 0
-        self._hotspot_last_restart_ok      = 0.0
+        self._hotspot_restart_streak        = 0
+        self._hotspot_last_restart_ok       = 0.0
         self._hotspot_healthy_since_restart = False
-        self._hotspot_idle_since           = None
+        self._hotspot_unhealthy_attempts    = 0
+        self._hotspot_circuit_open          = False
+        self._hotspot_idle_since            = None
         self._hotspot_idle_restarts        = 0
         self._log_throttle                 = {}
         self._last_tick_wall               = time.time()
@@ -1330,11 +1343,55 @@ class NetworkWorker:
             )
         return True, False, "OK"
 
+    @property
+    def hotspot_circuit_open(self):
+        return self._hotspot_circuit_open
+
+    def reset_hotspot_circuit(self):
+        self._hotspot_circuit_open          = False
+        self._hotspot_unhealthy_attempts    = 0
+        self._hotspot_failures              = 0
+        self._hotspot_restart_streak        = 0
+        self._hotspot_transition_streak     = 0
+        self._hotspot_healthy_since_restart = False
+        self._hotspot_backoff_until         = 0.0
+        self._hotspot_last_check            = 0.0
+
+    def _trip_hotspot_circuit(self):
+        """Windows ICS/IPNAT çekirdek sürücüsü kilitlendiğinde sonsuz döngüyü keser."""
+        self._hotspot_circuit_open          = True
+        self._hotspot_last_state            = "Off"
+        self._hotspot_needs_restart         = None
+        self._hotspot_healthy_since_restart = False
+        ipnat_note = ""
+        ipnat_st = get_service_status("ipnat")
+        if ipnat_st and ipnat_st[0] == SERVICE_STOPPED and ipnat_st[1] != 0:
+            ipnat_note = f" (Windows 'ipnat' çekirdek sürücüsü hata kodu {ipnat_st[1]} durumunda — düzeltmek için bilgisayarı Yeniden Başlatmanız gerekiyor)"
+        logging.error(
+            f"Hotspot art arda {self._hotspot_unhealthy_attempts} denemede de açılamadı/kalamadı{ipnat_note}. "
+            "Sistemi yormamak için otomatik Hotspot denemeleri duraklatıldı; bilgisayarı yeniden başlattıktan "
+            "veya 'Restart Mobile Hotspot'a tıkladıktan sonra devam edecektir."
+        )
+
+    def _mark_hotspot_healthy(self):
+        if self._hotspot_last_state != "On":
+            logging.info(f"Mobil Etkin Nokta (Hotspot) aktif ve internet paylaşımı sağlıklı (Gateway: {self._hotspot_virtual_ip}).")
+        self._hotspot_last_state            = "On"
+        self._hotspot_failures              = 0
+        self._hotspot_transition_streak     = 0
+        self._hotspot_unhealthy_attempts    = 0
+        self._hotspot_circuit_open          = False
+        self._hotspot_backoff_until         = 0.0
+        self._hotspot_healthy_since_restart = True
+        if time.time() - self._hotspot_last_restart_ok > 180:
+            self._hotspot_restart_streak = 0
+
     def _recover_hotspot_services(self):
         """icssvc ve SharedAccess (ICS/IPNAT) kilitlendiğinde her iki servisi de temiz şekilde yeniden başlatır."""
         logging.warning("Hotspot servisleri (icssvc / SharedAccess) yeniden başlatılıyor...")
         # 1) Önce icssvc'yi durdur (kilitlendiyse zorla sonlandır; icssvc kendi svchost'unda izole çalışır)
-        if is_service_running("icssvc") is not False:
+        st_ics = get_service_status("icssvc")
+        if st_ics is None or st_ics[0] != SERVICE_STOPPED:
             try:
                 run_cmd(["net", "stop", "icssvc", "/y"], timeout=15, label="net-stop-icssvc")
             except Exception:
@@ -1343,19 +1400,27 @@ class NetworkWorker:
                 except Exception:
                     pass
 
-        # 2) Ardından SharedAccess (ICS / ipnathlp / ipnat) servisini de mutlaka durdur
-        if is_service_running("SharedAccess") is not False:
+        # 2) Ardından SharedAccess (ICS / ipnathlp / ipnat) servisini durdur
+        st_sa = get_service_status("SharedAccess")
+        if st_sa is None or st_sa[0] != SERVICE_STOPPED:
             try:
                 run_cmd(["net", "stop", "SharedAccess", "/y"], timeout=15, label="net-stop-SharedAccess")
             except Exception:
                 pass
 
-        # ipnat çekirdek sürücüsünün temiz biçimde boşaltılması için bekle
-        time.sleep(2.5)
+        # Servislerin tamamen durmasını ve ipnat'ın boşalmasını bekle
+        for _ in range(10):
+            s1 = get_service_status("icssvc")
+            s2 = get_service_status("SharedAccess")
+            if (s1 is None or s1[0] == SERVICE_STOPPED) and (s2 is None or s2[0] == SERVICE_STOPPED):
+                break
+            time.sleep(0.5)
+        time.sleep(2.0)
 
-        # 3) Önce SharedAccess, sonra icssvc servisini başlat
+        # 3) Yalnızca gerçekten STOPPED durumundaysa başlat (zaten RUNNING / START_PENDING ise kod=2 hatası basma)
         for svc in ("SharedAccess", "icssvc"):
-            if is_service_running(svc) is False:
+            st = get_service_status(svc)
+            if st is not None and st[0] == SERVICE_STOPPED:
                 try:
                     run_cmd(["net", "start", svc], timeout=15, label=f"net-start-{svc}")
                 except Exception:
@@ -1374,7 +1439,12 @@ class NetworkWorker:
             run_cmd(["netsh", "interface", "set", "interface", wname, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-disable-stuck")
             time.sleep(2.5)
             run_cmd(["netsh", "interface", "set", "interface", wname, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-enable-stuck")
-            time.sleep(3.0)
+            # Fiziksel Wi-Fi adaptörü tekrar görünene kadar bekle (kendi resetimiz false-positive yaratmasın)
+            for _ in range(16):
+                time.sleep(0.5)
+                if self.has_wifi_hardware():
+                    break
+            time.sleep(1.5)
             return True
         except Exception as e:
             logging.error(f"Wi-Fi son çare reset başarısız: {e}")
@@ -1388,7 +1458,7 @@ class NetworkWorker:
         """
         Tek bir PowerShell çağrısıyla Hotspot'u başlatır veya (açık görünse bile)
         kapatıp temizce bekledikten sonra yeniden açarak ICS/NAT köprüsünü tazeler.
-        Başlatma sonrası 4 saniye boyunca Hotspot'un Windows (icssvc/IPNAT) tarafından
+        Başlatma sonrası 6 saniye boyunca Hotspot'un Windows (icssvc/IPNAT) tarafından
         geri kapatılmadığını doğrular; kapatıldıysa 'START_ABORTED' döndürür.
         """
         force_flag = "$true" if force_restart else "$false"
@@ -1420,7 +1490,7 @@ class NetworkWorker:
             "if (-not $task.Wait(30000)) { throw 'Start_timed_out' }; "
             "$result = $task.Result; "
             "if ($result.Status.ToString() -eq 'Success') { "
-            "    for ($k = 0; $k -lt 8; $k++) { "
+            "    for ($k = 0; $k -lt 12; $k++) { "
             "        Start-Sleep -Milliseconds 500; "
             "        $post = $tm.TetheringOperationalState.ToString(); "
             "        if ($post -eq 'Off') { Write-Output 'START_ABORTED'; exit 0 }; "
@@ -1435,7 +1505,7 @@ class NetworkWorker:
             ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
              "-Command", ps_script],
-            timeout=65, label="ps-hotspot-manage",
+            timeout=70, label="ps-hotspot-manage",
         )
 
     def _log_throttled(self, key, level, msg, every=300):
@@ -1506,6 +1576,15 @@ class NetworkWorker:
         if not force and not self.config.data.get("auto_hotspot_manage", True):
             self._maintain_wifi_independent(adapters=adapters)
             return
+
+        # Devre kesici açıksa (Windows ICS/IPNAT kilitli), manuel müdahale/restart gelene kadar hiçbir şey yapma
+        if not force and self._hotspot_circuit_open:
+            return
+
+        # Arka planda zaten bir Hotspot/Wi-Fi kurtarma işlemi sürüyorsa Wi-Fi durumuna dokunma (kendi resetimizi hata sanma)
+        if not wait and self._hotspot_lock.locked():
+            return
+
         now = time.time()
         if adapters is None:
             adapters = enumerate_adapters()
@@ -1513,10 +1592,7 @@ class NetworkWorker:
         if wifi != self._wifi_hw_present:
             if wifi:
                 logging.info("Kullanılabilir Wi-Fi bağdaştırıcısı algılandı. Hotspot yönetimi devrede.")
-                self._hotspot_failures              = 0
-                self._hotspot_restart_streak        = 0
-                self._hotspot_healthy_since_restart = False
-                self._hotspot_backoff_until         = 0.0
+                self.reset_hotspot_circuit()
             else:
                 logging.warning("Kullanılabilir Wi-Fi bağdaştırıcısı bulunamadı (devre dışı veya Kod 10 hatası). Hotspot atlandı.")
                 if self.config.data.get("auto_wifi_recovery", True):
@@ -1550,14 +1626,7 @@ class NetworkWorker:
                 logging.error(f"Hotspot sağlık kontrolü hatası: {e}")
                 return
             if healthy:
-                if self._hotspot_last_state != "On":
-                    logging.info(f"Mobil Etkin Nokta (Hotspot) aktif ve internet paylaşımı sağlıklı (Gateway: {self._hotspot_virtual_ip}).")
-                self._hotspot_last_state            = "On"
-                self._hotspot_failures              = 0
-                self._hotspot_backoff_until         = 0.0
-                self._hotspot_healthy_since_restart = True
-                if time.time() - self._hotspot_last_restart_ok > 180:
-                    self._hotspot_restart_streak = 0
+                self._mark_hotspot_healthy()
                 self._hotspot_lock.release()
                 return
             prechecked = (healthy, health_restart, reason)
@@ -1582,14 +1651,12 @@ class NetworkWorker:
                 else:
                     healthy, health_restart, reason = self._check_hotspot_health(adapters)
                 if healthy:
-                    if self._hotspot_last_state != "On":
-                        logging.info(f"Mobil Etkin Nokta (Hotspot) aktif ve internet paylaşımı sağlıklı (Gateway: {self._hotspot_virtual_ip}).")
-                    self._hotspot_last_state            = "On"
-                    self._hotspot_failures              = 0
-                    self._hotspot_backoff_until         = 0.0
-                    self._hotspot_healthy_since_restart = True
-                    if time.time() - self._hotspot_last_restart_ok > 180:
-                        self._hotspot_restart_streak = 0
+                    self._mark_hotspot_healthy()
+                    return
+
+                # Önceki 5 deneme de sağlıklı duruma hiç ulaşamadıysa yeni deneme başlatmadan devre kesiciyi aç
+                if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
+                    self._trip_hotspot_circuit()
                     return
 
                 if health_restart:
@@ -1604,30 +1671,34 @@ class NetworkWorker:
 
             self._set_grace("hotspot başlatılıyor/yenileniyor")
 
-            # Önceki başlatma hiç sağlıklı kalamadan tekrar bozulduysa servisleri/Wi-Fi'ı proaktif kurtar
+            # Bu denemeyi say (yalnızca _mark_hotspot_healthy ile sıfırlanır)
+            self._hotspot_unhealthy_attempts += 1
+            attempt = self._hotspot_unhealthy_attempts
+
+            # Kademeli kurtarma merdiveni: 2. denemede servisler, 4. denemede servisler + Wi-Fi adaptörü
             recovered_this_turn = False
-            if not self._hotspot_healthy_since_restart and self._hotspot_restart_streak >= 2:
-                if self._hotspot_restart_streak == 4:
-                    self._recover_hotspot_services()
-                    self._reset_wifi_adapter_for_hotspot("Hotspot art arda 4 kez kalamadı")
-                    recovered_this_turn = True
-                elif self._hotspot_restart_streak == 2 or (self._hotspot_restart_streak % 3 == 2):
-                    self._recover_hotspot_services()
-                    recovered_this_turn = True
+            if attempt == 2:
+                self._recover_hotspot_services()
+                recovered_this_turn = True
+            elif attempt == 4:
+                self._recover_hotspot_services()
+                self._reset_wifi_adapter_for_hotspot("Hotspot art arda 4 denemede de kalamadı")
+                recovered_this_turn = True
 
             result = None
             try:
                 result = self._start_or_restart_hotspot_ps(force_restart=needs_restart)
             except subprocess.TimeoutExpired:
-                self._recover_hotspot_services()
-                recovered_this_turn = True
+                if not recovered_this_turn:
+                    self._recover_hotspot_services()
+                    recovered_this_turn = True
                 result = self._start_or_restart_hotspot_ps(force_restart=True)
 
             out = (result.stdout or "") if result else ""
             tokens = set(out.split())
 
-            # Windows StartTetheringAsync 'Success' dönüp 1-4 sn içinde geri kapattıysa (IPNAT/SharedAccess kilitlenmesi):
-            # Hemen servisleri yeniden başlatıp bir kez daha dene.
+            # Windows StartTetheringAsync 'Success' dönüp 1-6 sn içinde geri kapattıysa (IPNAT/SharedAccess kilitlenmesi):
+            # Bu turda servis yenilenmediyse bir kez yenileyip dene.
             if "START_ABORTED" in tokens and not recovered_this_turn:
                 logging.warning("Mobil Etkin Nokta başlatıldı ancak Windows (icssvc/SharedAccess/IPNAT) birkaç saniye içinde geri kapattı -> servisler yenilenip tekrar denenecek.")
                 self._recover_hotspot_services()
@@ -1641,12 +1712,9 @@ class NetworkWorker:
                     tokens = set()
 
             if "STARTED" in tokens or "RESTARTED" in tokens:
-                self._hotspot_needs_restart        = None
-                self._hotspot_transition_streak    = 0
-                self._hotspot_failures             = 0
-                self._hotspot_backoff_until        = 0.0
-                self._hotspot_sharing_failures     = 0
-                self._hotspot_dns_verified         = False
+                self._hotspot_needs_restart    = None
+                self._hotspot_sharing_failures = 0
+                self._hotspot_dns_verified     = False
                 if "STARTED" in tokens and not needs_restart:
                     self._hotspot_unverified_restarted = False
                     logging.info("Mobil Etkin Nokta (Hotspot) kapalıydı -> başarıyla başlatıldı.")
@@ -1655,8 +1723,6 @@ class NetworkWorker:
                 self._hotspot_last_state = "On"
                 nowt = time.time()
                 self._hotspot_last_check = nowt
-                # Yalnızca bir önceki başlatmadan sonra gerçekten sağlıklı çalıştıysa seriyi sıfırla;
-                # aksi halde bekleme süresi 600s'yi geçse bile seri asla 1'e geri düşmesin.
                 if self._hotspot_healthy_since_restart or self._hotspot_restart_streak == 0:
                     self._hotspot_restart_streak = 1
                 else:
@@ -1666,52 +1732,59 @@ class NetworkWorker:
                 if self._hotspot_restart_streak > 1:
                     d = self._hotspot_backoff_delay(self._hotspot_restart_streak - 1)
                     self._hotspot_backoff_until = nowt + d
-                    logging.warning(f"Hotspot kısa sürede tekrar bozuldu ({self._hotspot_restart_streak}. restart). Sonraki otomatik deneme en erken {d}s sonra.")
+                    logging.warning(f"Hotspot kısa sürede tekrar bozuldu ({attempt}/{self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS}. deneme). Sonraki otomatik kontrol en erken {d}s sonra.")
                 self._set_grace("hotspot başlatıldı")
             elif "START_ABORTED" in tokens:
                 self._hotspot_last_state            = "Off"
                 self._hotspot_healthy_since_restart = False
                 self._hotspot_failures             += 1
-                self._hotspot_restart_streak       += 1
-                if self._hotspot_failures == 2 or (self._hotspot_failures >= 6 and self._hotspot_failures % 6 == 0):
-                    self._reset_wifi_adapter_for_hotspot("Servis yenilemeye rağmen Hotspot hemen kapanıyor")
-                delay = self._hotspot_backoff_delay(self._hotspot_failures)
-                self._hotspot_backoff_until = time.time() + delay
-                self._log_throttled(
-                    "hs_aborted", logging.ERROR,
-                    f"Mobil Etkin Nokta başlatıldıktan hemen sonra Windows tarafından kapatıldı (ICS/IPNAT hatası, {self._hotspot_failures}. deneme). {delay}s sonra tekrar denenecek.",
-                    every=120,
-                )
+                if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
+                    self._trip_hotspot_circuit()
+                else:
+                    delay = self._hotspot_backoff_delay(self._hotspot_unhealthy_attempts)
+                    self._hotspot_backoff_until = time.time() + delay
+                    logging.error(
+                        f"Mobil Etkin Nokta başlatıldıktan hemen sonra Windows tarafından kapatıldı "
+                        f"(ICS/IPNAT hatası, {attempt}/{self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS}. deneme). {delay}s sonra tekrar denenecek."
+                    )
             elif "IN_TRANSITION" in tokens:
-                self._hotspot_failures += 1
-                self._hotspot_transition_streak += 1
-                streak = self._hotspot_transition_streak
-                delay = self._hotspot_backoff_delay(self._hotspot_failures)
-                self._log_throttled("hs_transition", logging.WARNING, f"Hotspot 'InTransition' (geçiş) durumunda takılı ({streak}. deneme). Sonraki deneme {delay}s sonra.", every=120)
-                if streak == 3:
-                    logging.warning("Hotspot geçiş durumundan çıkamıyor -> icssvc / SharedAccess servisleri yeniden başlatılıyor...")
-                    self._recover_hotspot_services()
-                elif streak >= 6:
-                    self._hotspot_transition_streak = 0
-                    self._reset_wifi_adapter_for_hotspot("Servis yenileme yetmedi (InTransition)")
-                self._hotspot_backoff_until = time.time() + delay
+                self._hotspot_last_state            = "Off"
+                self._hotspot_healthy_since_restart = False
+                self._hotspot_failures             += 1
+                self._hotspot_transition_streak    += 1
+                if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
+                    self._trip_hotspot_circuit()
+                else:
+                    delay = self._hotspot_backoff_delay(self._hotspot_unhealthy_attempts)
+                    self._hotspot_backoff_until = time.time() + delay
+                    logging.warning(
+                        f"Hotspot 'InTransition' (geçiş) durumunda takılı "
+                        f"({attempt}/{self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS}. deneme). Sonraki deneme {delay}s sonra."
+                    )
             else:
                 self._hotspot_last_state            = "Off"
                 self._hotspot_healthy_since_restart = False
                 self._hotspot_failures             += 1
-                if self._hotspot_failures >= 2 and not recovered_this_turn:
-                    self._recover_hotspot_services()
-                delay = self._hotspot_backoff_delay(self._hotspot_failures)
-                self._hotspot_backoff_until = time.time() + delay
-                err_msg = _one_line((result.stderr or result.stdout) if result else "Bilinmeyen hata")
-                self._log_throttled("hs_start_fail", logging.ERROR, f"Mobil Etkin Nokta başlatılamadı ({err_msg[:200]}). {delay}s sonra tekrar denenecek.", every=120)
+                if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
+                    self._trip_hotspot_circuit()
+                else:
+                    delay = self._hotspot_backoff_delay(self._hotspot_unhealthy_attempts)
+                    self._hotspot_backoff_until = time.time() + delay
+                    err_msg = _one_line((result.stderr or result.stdout) if result else "Bilinmeyen hata")
+                    logging.error(
+                        f"Mobil Etkin Nokta başlatılamadı ({err_msg[:200]}, "
+                        f"{attempt}/{self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS}. deneme). {delay}s sonra tekrar denenecek."
+                    )
         except Exception as e:
-            self._hotspot_failures += 1
-            if self._hotspot_failures >= 2:
-                self._recover_hotspot_services()
-            delay = self._hotspot_backoff_delay(self._hotspot_failures)
-            self._hotspot_backoff_until = time.time() + delay
-            self._log_throttled("hs_exc", logging.ERROR, f"Hotspot işlemi sırasında hata: {e}. {delay}s sonra tekrar denenecek.", every=120)
+            self._hotspot_last_state            = "Off"
+            self._hotspot_healthy_since_restart = False
+            self._hotspot_failures             += 1
+            if self._hotspot_unhealthy_attempts >= self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS:
+                self._trip_hotspot_circuit()
+            else:
+                delay = self._hotspot_backoff_delay(max(1, self._hotspot_unhealthy_attempts))
+                self._hotspot_backoff_until = time.time() + delay
+                logging.error(f"Hotspot işlemi sırasında hata: {e} ({self._hotspot_unhealthy_attempts}/{self.HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS}. deneme). {delay}s sonra tekrar denenecek.")
         finally:
             self._hotspot_lock.release()
 
@@ -1820,11 +1893,7 @@ class NetworkWorker:
         if restored:
             if self._hotspot_last_state == "On":
                 self._hotspot_needs_restart = f"'{adapter}' adaptörü resetlendi (ICS köprüsü tazeleme)"
-            self._hotspot_failures              = 0
-            self._hotspot_restart_streak        = 0
-            self._hotspot_healthy_since_restart = False
-            self._hotspot_last_check            = 0.0
-            self._hotspot_backoff_until         = 0.0
+            self.reset_hotspot_circuit()
             self.manage_hotspot(force=True)
 
     def get_wifi_adapter_name(self):
@@ -1858,11 +1927,7 @@ class NetworkWorker:
             time.sleep(2)
             run_cmd(["netsh", "interface", "set", "interface", wifi_name, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-wifi-enable")
             logging.info(f"'{wifi_name}' Wi-Fi adaptörü başarıyla yeniden başlatıldı.")
-            self._hotspot_failures              = 0
-            self._hotspot_restart_streak        = 0
-            self._hotspot_healthy_since_restart = False
-            self._hotspot_last_check            = 0.0
-            self._hotspot_backoff_until         = 0.0
+            self.reset_hotspot_circuit()
             self.manage_hotspot(force=True)
         except Exception as e:
             logging.error(f"Wi-Fi adaptör reset hatası: {e}")
@@ -1875,12 +1940,8 @@ class NetworkWorker:
 
     def restart_hotspot(self, reason="Manual restart by user", wait=False):
         """Mobil Etkin Noktayı (Hotspot) ve ICS internet paylaşım köprüsünü yeniden başlatır."""
-        self._hotspot_needs_restart         = reason
-        self._hotspot_failures              = 0
-        self._hotspot_restart_streak        = 0
-        self._hotspot_healthy_since_restart = False
-        self._hotspot_last_check            = 0.0
-        self._hotspot_backoff_until         = 0.0
+        self.reset_hotspot_circuit()
+        self._hotspot_needs_restart = reason
         self.manage_hotspot(force=True, wait=wait)
 
     def _monitor_tick(self):
@@ -1991,13 +2052,8 @@ class NetworkWorker:
                 self._last_tick_wall = now_wall
                 if gap > max(40, self.config.data["check_interval"] * 4):
                     logging.warning(f"Sistem uykudan/bekleme modundan döndü (~{int(gap)}s kesinti). Hotspot ve ağ durumu yeniden doğrulanacak.")
-                    self._hotspot_transition_streak     = 0
-                    self._hotspot_failures              = 0
-                    self._hotspot_restart_streak        = 0
-                    self._hotspot_healthy_since_restart = False
-                    self._hotspot_backoff_until         = 0.0
-                    self._hotspot_last_check            = 0.0
-                    self._hotspot_dns_verified          = False
+                    self.reset_hotspot_circuit()
+                    self._hotspot_dns_verified = False
                     self._set_grace("uykudan dönüş")
                 self._monitor_tick()
             except Exception as e:
@@ -2373,6 +2429,9 @@ class ITUApp:
         except Exception as e:
             logging.error(f"Modül ayarı kaydedilemedi: {e}")
 
+        if key == "auto_hotspot_manage" and val:
+            self.worker.reset_hotspot_circuit()
+
         # Tüm modüller kapalıysa sistemi pasife al; en az biri açıksa aktif et
         any_enabled = any(self.config.data.get(k, False) for k in NetworkWorker.MODULE_KEYS)
         self.worker.is_active = any_enabled
@@ -2409,6 +2468,9 @@ class ITUApp:
             }
             status_text = f"Status: {status.value}"
             color = color_map.get(status, "white")
+            if status == Status.ACTIVE and self.worker.hotspot_circuit_open:
+                status_text = "Status: Active (Hotspot Paused - OS Error)"
+                color = "#e5c07b"
         new_state = (status_text, color)
         if new_state != self._last_ui_status:
             self.status_lbl.configure(text=status_text, text_color=color)
@@ -2456,6 +2518,7 @@ class ITUApp:
     def handle_act(self):
         if self._action_busy:
             return
+        self.worker.reset_hotspot_circuit()
         self.worker.is_active = True
         for key, var in self._module_vars.items():
             var.set(True)
