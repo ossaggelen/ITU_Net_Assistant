@@ -1,22 +1,31 @@
 # ITU Net Assistant
 
-İTÜ Gölet Yurtlarında ethernete bağlıyken bile ağın sık koptuğu ve diğer cihazların bağlanabileceği bir Wi-Fi ağı olmadığı bir ortamda Ethernet bağlantısını otomatik olarak izleyen, koptuğunda adaptörü resetleyerek bağlantıyı tazeleyen ve ardından diğer cihazlarınızın bağlanabilmesi için Windows Mobil İnternet Paylaşımını (Hotspot) otomatik açan ve sürekli açık kalmasını sağlayan Windows masaüstü aracı.
+İTÜ Gölet Yurtları için geliştirilen bu Windows masaüstü aracı, Ethernet bağlantısını izler ve kesintilerde bağlantıyı geri getirmeye çalışır. Ethernet hazır olduğunda Windows Mobil Etkin Noktası'nı açar ve internet paylaşımını denetler.
 
 ## Nasıl Çalışır?
 
-1. **Kablo Kontrolü:** Ethernet kablosu takılı değilse gereksiz reset atmaz veya hotspot'la ilgilenmez, kablo takılana kadar pasif modda bekler.
-2. **Doğrudan Ethernet Testi:** İnternet kontrolünü doğrudan Ethernet kartının IP adresine soket bağlayarak yapar. Bilgisayarda başka bir ağ (Wi-Fi vb.) açık olsa bile Ethernet'in gerçek durumu izlenir.
-3. **Otomatik Adaptör Reset:** Bağlantı kesildiğinde Ethernet adaptörünü devre dışı bırakıp tekrar etkinleştirir ve DHCP'den yeni IP gelene kadar bekler. Bunun sonucunda genelde internet bağlantısı tekrar sağlanmış olur.
-4. **Hotspot Otomasyonu, Wi-Fi Keepalive ve Paylaşım Testi:** İnternet bağlantısı geldikten sonra Windows Mobil İnternet Paylaşımını (Hotspot) arka planda otomatik açar. Sadece Hotspot'un açık görünmesini değil; sanal Wi-Fi Direct adaptörünün IP durumunu (`192.168.137.x`), `icssvc` / `SharedAccess` (ICS) servislerini ve ICS DNS/NAT köprüsünü sıfır alt-süreçle (C-API + hafif UDP DNS soketi) denetler. Ayrıca modern Windows 11 laptoplarda (Modern Standby) Wi-Fi kartının boşta kalınca uykuya girip (RTD3) kilitlenmesini engellemek için hafif Wi-Fi D0 keepalive yoklaması yapar; radyo donması veya Wi-Fi Direct güvenlik motorunun durması (Event 11004) halinde Hotspot'u otomatik olarak yeniden başlatır.
-5. **Sistem Tepsisi (Tray) & Sessiz Başlangıç:** Kapatıldığında sistem tepsisine küçülür. İstenirse Windows açılışında kullanıcıyı rahatsız etmeden arka planda başlayacak şekilde ayarlanabilir.
+1. **Kablo kontrolü.** Kablo takılı değilse Ethernet onarımı ve hotspot yönetimi bekler.
+2. **Bağlantı testi.** Önce Ethernet IP'sine bağlı TCP bağlantıları denenir. VPN ve tünel uyumluluğu için yedek kontroller Windows'un varsayılan rotasını kullanabilir.
+3. **Otomatik Ethernet onarımı.** Art arda başarısız kontrollerden sonra, kablo takılıysa ve aktif trafik yoksa bağlantı tekrar sınanır. DHCP kullanan kartta IPv4 adresi veya ağ geçidi eksikse ya da son iki dakikada aynı kart için DHCP reddi veya yenileme hatası kaydedildiyse uygulama önce o kartın IP kirasını yenilemeyi dener. Erişim düzelmezse kartı kapatıp açabilir. Elle sıfırlama doğrudan kartı kapatıp açar.
+4. **Hotspot ve internet paylaşımı.** Ethernet hazır olduğunda mobil hotspot'u açar. Wi-Fi Direct adaptörünün IP adresini, paylaşım servislerini, DHCP dinleyicisini (UDP 67) ve DNS yanıtını denetler. Bu kontroller telefondan internete erişimi tek başına kanıtlamaz. Bir cihaz ayrıldığında veya paylaşım hatası oluştuğunda fiziksel Wi-Fi kartını sıfırlamaz.
+5. **Sistem tepsisi ve sessiz başlangıç.** Pencere kapatıldığında uygulama sistem tepsisine küçülür. İstenirse oturum açıldığında arka planda başlayabilir.
 
 ## Kullanım
 
 Ağ kartını resetleyebilmek için uygulamanın yönetici yetkisiyle çalışması gerekir.
-`dist/ITUNetAssistant.exe` (veya derlenen tek dosya exe) doğrudan çalıştırılabilir.
+Uygulamayı her seferinde aynı klasördeki `ITUNetAssistant.exe` dosyasından çalıştırın. Ayarlar ve günlük bu dosyanın yanındadır. Otomatik başlangıç görevi de çalıştırdığınız kopyayı kullanır.
 
-* **Dashboard:** Bağlantı durumunu (Active, Passive, Resetting vb.) canlı gösterir; manuel reset atma, logları açma ve ayarları düzenleme seçenekleri sunar.
-* **Ayarlar:** Adaptör adı (varsayılan: `Ethernet`), kontrol aralığı ve başlangıçta otomatik çalışma tercihi `settings.json` dosyasında saklanır, arayüzden değiştirilebilir.
+Dashboard üzerinden izlemeyi durdurabilir, elle onarım başlatabilir ve günlüğü açabilirsiniz. Adaptör adı (varsayılan `Ethernet`), kontrol aralığı ve başlangıç tercihi `settings.json` dosyasında saklanır.
+
+### Hotspot açıkken telefon IP alamıyorsa
+
+Otomatik hotspot yönetimi etkinse uygulama, sanal kartın geçerli IP'sinin veya DHCP ve DNS dinleyicilerinin iki ardışık kontrolde eksik olduğunu görünce Windows HomeNet paylaşım kayıtlarını denetler.
+
+- Tek iç paylaşım rolü (`IsIcsPrivate`) artık mevcut olmayan bir Wi-Fi Direct aygıtına ait olmalıdır. Aygıt kimliği hem takılı cihazlar hem de gizli ağ adaptörleriyle karşılaştırılır.
+- İnternet kaynağı izlenen kart olmalıdır. Uygulama, bağlı istemci veya geri gelen bir IPv4 DHCP/DNS dinleyicisi görürse eski kayıt temizliğini erteler. Başka bir paylaşım, etkin port yönlendirmesi veya belirsiz bir durum saptarsa temizliği durdurur.
+- Denetimler geçerse hotspot'u kapatıp rolleri yeniden kontrol eder. Eski aygıta bağlı bir dış paylaşım hâlâ aynı Ethernet kartında etkinse onu kapatır ve eski iç rolü kaldırır. Hotspot'u yeniden açıp sonraki turda DHCP dinleyicisini ve DNS yanıtını doğrular. Sonuçlar `ITU_Net_Assistant.log` dosyasına yazılır.
+
+Eski rol yoksa olağan kurtarma adımları hotspot'u ve gerekirse Windows paylaşım servislerini yeniden başlatmayı içerir. Başarısız denemeler sınırlıdır. Otomatik onarım duraklatılırsa 30 dakika sonra yeniden denenir. Program DNS sunucusu, Ethernet güç seçenekleri veya hotspot bandı seçimini değiştirmez.
 
 ## Kaynak Koddan Çalıştırma ve Derleme
 
@@ -35,4 +44,6 @@ Uygulamayı bağımsız tek bir `.exe` haline getirmek için:
 pyinstaller ITUNetAssistant.spec
 ```
 
-Çıktı `dist/ITUNetAssistant.exe` konumunda oluşturulur.
+Çıktı `dist/ITUNetAssistant.exe` konumunda oluşturulur. Windows PowerShell 5.1 için yazılan `network_recovery.ps1` dosyası EXE'ye dahil edilir. Kaynaktan çalıştırırken bu dosyayı Python dosyasının yanında tutun. Güncellerken uygulamayı tepsiden kapatın ve yeni EXE'yi otomatik başlangıçta kullanılan kopyanın yerine koyun.
+
+Windows üzerinde ağ ayarlarını değiştirmeden testleri çalıştırmak için `python -m unittest discover -s tests -v` komutunu kullanın.

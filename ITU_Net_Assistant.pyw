@@ -9,6 +9,7 @@ import sys
 import ctypes
 import struct
 import atexit
+from uuid import UUID
 from ctypes import wintypes
 from enum import Enum
 from logging.handlers import RotatingFileHandler
@@ -17,7 +18,7 @@ from PIL import Image, ImageDraw, ImageTk
 import pystray
 from pystray import MenuItem as item
 
-APP_VERSION = "2026.12.06"
+APP_VERSION = "2026.12.21.1"
 
 # ==============================================================================
 # 0. CUSTOMTKINTER IDLE TIMER TAMING
@@ -206,6 +207,21 @@ def run_cmd(args, timeout, label=None):
     return result
 
 # ==============================================================================
+def run_network_recovery(adapter, *, hotspot):
+    # Use the resource bundled with this build. Only typed IDs enter the command.
+    guid = UUID(adapter["guid"])
+    index = int(adapter["if_index"])
+    if not guid.int or index <= 0:
+        raise ValueError("Geçersiz adaptör kimliği")
+    with open(os.path.join(os.path.dirname(__file__), "network_recovery.ps1"), encoding="utf-8") as source:
+        script = source.read()
+    action = f"Invoke-StaleShareRepair '{guid}'" if hotspot else f"Invoke-EthernetRenew '{guid}' {index}"
+    return run_cmd(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script + "\n" + action],
+        timeout=110 if hotspot else 25, label="ps-ics-repair" if hotspot else "ps-ethernet-renew",
+    )
+
+
 # 2. STATUS ENUM
 # ==============================================================================
 class Status(Enum):
@@ -243,7 +259,7 @@ def is_admin():
     except Exception:
         return False
 
-if not is_admin():
+if __name__ == "__main__" and not is_admin():
     if getattr(sys, "frozen", False):
         _params = subprocess.list2cmdline(sys.argv[1:])
     else:
@@ -511,6 +527,32 @@ class _MIB_IFROW(ctypes.Structure):
         ("bDescr", ctypes.c_ubyte * 256),
     ]
 
+def get_hotspot_udp_ports(ip):
+    """Hotspot IP'sine veya tüm IPv4 adreslerine bağlı DHCP/DNS portları. Okunamazsa None."""
+    if not _iphlpapi:
+        return None
+    try:
+        address = socket.inet_aton(ip)
+        size = wintypes.DWORD(4096)
+        for _ in range(3):
+            buf = ctypes.create_string_buffer(size.value)
+            result = _iphlpapi.GetUdpTable(buf, ctypes.byref(size), False)
+            if result == 122:  # ERROR_INSUFFICIENT_BUFFER
+                continue
+            if result != 0:
+                return None
+            # MIB_UDPTABLE: DWORD satır sayısı, ardından IPv4 ve ağ sıralı port (DWORD).
+            count, = struct.unpack_from("<I", buf)
+            if 4 + count * 8 > len(buf):
+                return None
+            return {
+                port for local, port in struct.iter_unpack("!4sH2x", buf[4:4 + count * 8])
+                if port in (53, 67) and local in (address, b"\0" * 4)
+            }
+    except (AttributeError, OSError, ValueError):
+        return None
+    return None
+
 def get_adapter_rx_stats(if_index):
     """
     Adaptörün alınan bayt ve unicast paket sayaçlarını C API (GetIfEntry) ile okur (<0.05ms, 0 process).
@@ -608,6 +650,7 @@ def enumerate_adapters():
         ipv4_all = _walk_ipv4_list(a.FirstUnicastAddress)
         adapters.append({
             "name"       : a.FriendlyName or "",
+            "guid"       : (a.AdapterName or b"").decode("ascii", errors="replace"),
             "description": a.Description or "",
             "if_index"   : a.IfIndex,
             "if_type"    : a.IfType,
@@ -750,12 +793,12 @@ class Config:
 # ==============================================================================
 class NetworkWorker:
     HOTSPOT_ON_INTERVAL              = 15    # Hotspot 'On' iken sıfır-süreç (C-API + DNS soket) sağlık kontrol periyodu
-    HOTSPOT_OFF_INTERVAL             = 10    # Hotspot kapalıyken veya bilinmiyorken kontrol periyodu
+    HOTSPOT_OFF_INTERVAL             = 5     # Kapalıyken ve paylaşımın ilk doğrulaması beklenirken
     HOTSPOT_MAX_BACKOFF              = 1800  # Hata sürdükçe bekleme 30s,60s,120s... şeklinde artar, en fazla 30 dk
     HOTSPOT_SHARING_FAIL_LIMIT       = 2     # Kaç ardışık paylaşım/DNS hatasında hotspot yeniden başlatılsın
     HOTSPOT_MAX_CONSECUTIVE_ATTEMPTS = 5     # Sağlıklı duruma hiç geçemeden üst üste en fazla kaç deneme yapılsın (sonrasında devre kesici)
     WIFI_RECOVER_MAX_ATTEMPTS        = 3     # Wi-Fi kartı kaybolunca en fazla kaç otomatik kurtarma denensin (sonra reboot uyarısı)
-    HOTSPOT_CIRCUIT_RETRY            = 1800  # Devre kesici açıldıktan kaç sn sonra kendiliğinden bir tur daha denensin (ipnat çökmesi hariç)
+    HOTSPOT_CIRCUIT_RETRY            = 1800  # Devre kesici açıldıktan kaç sn sonra kendiliğinden bir tur daha denensin
     HOTSPOT_WAIT_BACKOFF             = 60    # Wi-Fi kapalı / Windows internet profili yok gibi "bizim düzeltemeyeceğimiz" durumlarda bekleme
 
     FAILS_BEFORE_RESET          = 3
@@ -808,6 +851,7 @@ class NetworkWorker:
         self._wifi_hw_present              = None
         self._hotspot_needs_restart        = None
         self._hotspot_sharing_failures     = 0
+        self._hotspot_dead_checks          = 0
         self._hotspot_dns_verified         = False
         self._hotspot_restart_streak        = 0
         self._hotspot_last_restart_ok       = 0.0
@@ -815,7 +859,6 @@ class NetworkWorker:
         self._hotspot_unhealthy_attempts    = 0
         self._hotspot_circuit_open          = False
         self._hotspot_circuit_opened_at     = 0.0
-        self._hotspot_circuit_needs_reboot  = False
         self._hotspot_failure_alerted       = False
         self._hotspot_wait_reason           = None   # Bizim düzeltemeyeceğimiz bekleme sebebi (UI'da gösterilir)
         self.on_alert                       = None   # UI: (title, message) -> tepsi bildirimi
@@ -1080,9 +1123,8 @@ class NetworkWorker:
 
     def _probe_hotspot_sharing(self, hotspot_ip):
         """
-        Hotspot sanal adaptör IP'si (örn. 192.168.137.1:53) üzerindeki Windows ICS DNS/NAT
-        köprüsüne gerçek bir DNS sorgusu göndererek bağlı cihazlara internet gidip gitmediğini
-        test eder (~2-15 ms, 0 process, ~38 byte).
+        Hotspot IP'sindeki Windows ICS DNS vekilini sorgular. İstemcinin DHCP ile adres
+        aldığını veya NAT üzerinden internete çıkabildiğini tek başına kanıtlamaz.
         Dönüş: "ok" (geçerli yanıt) / "bad_reply" (vekil canlı ama hata döndürdü, örn. upstream DNS yok)
                / "no_reply" (vekil hiç yanıt vermiyor: port kapalı / kilitli -> hotspot tarafı bozuk)
         """
@@ -1223,20 +1265,26 @@ class NetworkWorker:
 
     def _check_hotspot_health(self, adapters=None):
         """
-        PowerShell çalıştırmadan (<10ms, 0 process) Hotspot'un gerçekten açık olduğunu,
-        sanal adaptörün IP'sinin korunduğunu, icssvc + SharedAccess (ICS) servislerinin
-        çalıştığını, internet paylaşımının (DNS/NAT) yanıt verdiğini ve Wi-Fi radyo/güvenlik
-        motorunun kilitlenmediğini doğrular.
+        Alt süreç açmadan sanal adaptörü, servisleri, DHCP/DNS ve radyoyu denetler.
         Dönüş: (is_healthy: bool, needs_restart: bool, reason: str)
         """
         v_up, v_ip, v_name = self.get_hotspot_virtual_adapter(adapters=adapters)
+        previous_dead = self._hotspot_dead_checks
+        self._hotspot_dead_checks = 0
         if not v_up:
             self._hotspot_virtual_ip = None
+            self._hotspot_sharing_failures = 0
             return False, False, "Hotspot sanal adaptörü kapalı"
 
         if not v_ip:
             self._hotspot_virtual_ip = None
-            return False, True, f"Hotspot açık görünüyor ancak sanal adaptör ('{v_name}') IP adresini kaybetti"
+            self._hotspot_dns_verified = False
+            if self.status != Status.ACTIVE:
+                return True, False, "Ethernet interneti bekleniyor"
+            self._hotspot_dead_checks = previous_dead + 1
+            if self._hotspot_dead_checks < self.HOTSPOT_SHARING_FAIL_LIMIT:
+                return True, False, "Hotspot IP adresi bekleniyor"
+            return False, True, f"Hotspot sanal adaptörü ('{v_name}') IP adresini kaybetti"
 
         self._hotspot_virtual_ip = v_ip
 
@@ -1251,18 +1299,21 @@ class NetworkWorker:
         if ipnat_st and ipnat_st[0] == SERVICE_STOPPED and ipnat_st[1] != 0:
             return False, True, f"ipnat (ICS NAT) sürücüsü hata kodu {ipnat_st[1]} ile durmuş"
 
+        ports = get_hotspot_udp_ports(v_ip)
+        dhcp_missing = ports is not None and 67 not in ports
         probe = self._probe_hotspot_sharing(v_ip)
-        if probe == "ok":
+        if probe == "ok" and not dhcp_missing:
             if not self._hotspot_dns_verified:
                 self._hotspot_dns_verified = True
-                logging.info(f"Hotspot internet paylaşımı (ICS/DNS köprüsü) doğrulandı (Gateway: {v_ip}).")
+                dhcp = "dinleniyor" if ports is not None else "durumu okunamadı"
+                logging.info(f"Hotspot DNS yanıtı doğrulandı, DHCP (UDP 67) {dhcp} (Gateway: {v_ip}).")
             elif self._hotspot_sharing_failures > 0:
                 logging.info(f"Hotspot internet paylaşımı kendiliğinden normale döndü (Gateway: {v_ip}).")
             self._hotspot_sharing_failures = 0
 
             # 0) Aktif bağlı istemci var mı? (Telefon, tablet vb.)
             prefix = v_ip.rsplit(".", 1)[0] + "."
-            client_count, clients = get_hotspot_clients_count(prefix=prefix)
+            client_count, _ = get_hotspot_clients_count(prefix=prefix)
             if client_count > 0:
                 # İstemciler aktif olarak bağlı ve internet paylaşımı doğrulanmış.
                 # Bağlantıyı asla kesme ve reset atma!
@@ -1285,7 +1336,7 @@ class NetworkWorker:
 
         # Vekil yanıt verdi ama hata döndürdü: bilgisayarın kendisi de isim çözemiyorsa sorun
         # okul/ISS DNS'inde demektir; hotspot'u yeniden başlatmak işe yaramaz -> bekle.
-        if probe == "bad_reply" and not self._host_dns_works():
+        if not dhcp_missing and probe == "bad_reply" and not self._host_dns_works():
             self._log_throttled(
                 "hs_upstream_dns", logging.WARNING,
                 "Hotspot DNS vekili hata döndürüyor ancak bilgisayarın kendi DNS çözümlemesi de çalışmıyor "
@@ -1296,19 +1347,22 @@ class NetworkWorker:
 
         self._hotspot_sharing_failures += 1
         n = self._hotspot_sharing_failures
+        if ports == set() and probe == "no_reply":
+            self._hotspot_dead_checks = previous_dead + 1
+            n = self._hotspot_dead_checks
 
-        # Paylaşım köprüsü hiç doğrulanmamış olsa bile (örn. hotspot açılışından beri DNS vekili ölü)
-        # sessizce "sağlıklı" sayma: bağlı cihazlar "internet yok" görür. Kurtarma merdiveni
-        # (hotspot restart -> servis yenileme -> Wi-Fi reset) ve devre kesici sonsuz döngüyü sınırlar.
+        problems = []
+        if dhcp_missing:
+            problems.append("DHCP (UDP 67) dinlenmiyor")
+        if probe != "ok":
+            if ports is not None and 53 not in ports:
+                problems.append("DNS (UDP 53) dinlenmiyor")
+            else:
+                problems.append("DNS hata döndürdü" if probe == "bad_reply" else "DNS yanıt vermiyor")
+        reason = f"Hotspot {v_ip} — {', '.join(problems)} ({n}/{self.HOTSPOT_SHARING_FAIL_LIMIT})"
         if n >= self.HOTSPOT_SHARING_FAIL_LIMIT:
-            client_count, _ = get_hotspot_clients_count(prefix=v_ip.rsplit(".", 1)[0] + ".")
-            who = f", {client_count} bağlı cihaz internetsiz" if client_count else ""
-            return (
-                False,
-                True,
-                f"Hotspot açık ancak internet paylaşımı (ICS/DNS {v_ip}:53) yanıt vermiyor ({n}/{self.HOTSPOT_SHARING_FAIL_LIMIT}{who})",
-            )
-        logging.warning(f"Hotspot internet paylaşım testi başarısız ({n}/{self.HOTSPOT_SHARING_FAIL_LIMIT}, Gateway: {v_ip}). Tekrar kontrol edilecek...")
+            return False, True, reason
+        logging.warning(f"{reason}. Tekrar kontrol edilecek...")
         return True, False, "Paylaşım tekrar denenecek"
 
     @property
@@ -1322,7 +1376,7 @@ class NetworkWorker:
         if not self.config.data.get("auto_hotspot_manage", True):
             return None
         if self._hotspot_circuit_open:
-            return "Hotspot paused - reboot needed" if self._hotspot_circuit_needs_reboot else "Hotspot paused - OS error"
+            return "Hotspot paused - OS error"
         if self._hotspot_wait_reason:
             return "Hotspot waiting (Wi-Fi off / no internet profile)"
         if self._hotspot_unhealthy_attempts > 0 or self._hotspot_needs_restart or self._hotspot_sharing_failures > 0:
@@ -1330,6 +1384,8 @@ class NetworkWorker:
         return None
 
     def reset_hotspot_circuit(self):
+        self._hotspot_dead_checks          = 0
+        self._hotspot_sharing_failures     = 0
         self._hotspot_circuit_open          = False
         self._hotspot_unhealthy_attempts    = 0
         self._hotspot_restart_streak        = 0
@@ -1337,7 +1393,6 @@ class NetworkWorker:
         self._hotspot_backoff_until         = 0.0
         self._hotspot_last_check            = 0.0
         self._hotspot_circuit_opened_at     = 0.0
-        self._hotspot_circuit_needs_reboot  = False
 
     def _alert(self, title, message):
         """Kullanıcıya tepsi bildirimi gönderir (UI tarafı on_alert'i bağlar)."""
@@ -1348,8 +1403,8 @@ class NetworkWorker:
             except Exception:
                 pass
 
-    def _trip_hotspot_circuit(self):
-        """Windows ICS/IPNAT çekirdek sürücüsü kilitlendiğinde sonsuz döngüyü keser."""
+    def _trip_hotspot_circuit(self, reason=None):
+        """Paylaşım onarılamadığında tekrarlanan kesintileri sınırla."""
         self._hotspot_circuit_open          = True
         self._hotspot_last_state            = "Off"
         self._hotspot_needs_restart         = None
@@ -1357,22 +1412,18 @@ class NetworkWorker:
         self._hotspot_circuit_opened_at     = time.time()
         ipnat_note = ""
         ipnat_st = get_service_status("ipnat")
-        self._hotspot_circuit_needs_reboot = bool(ipnat_st and ipnat_st[0] == SERVICE_STOPPED and ipnat_st[1] != 0)
-        if self._hotspot_circuit_needs_reboot:
-            ipnat_note = f" (Windows 'ipnat' çekirdek sürücüsü hata kodu {ipnat_st[1]} durumunda — düzeltmek için bilgisayarı Yeniden Başlatmanız gerekiyor)"
-            retry_note = "bilgisayarı yeniden başlattıktan veya 'Restart Mobile Hotspot'a tıkladıktan sonra devam edecektir."
-        else:
-            retry_note = (f"{self.HOTSPOT_CIRCUIT_RETRY // 60} dk sonra otomatik olarak bir tur daha denenecek "
-                          "(veya 'Restart Mobile Hotspot'a tıklayın).")
-        logging.error(
-            f"Hotspot art arda {self._hotspot_unhealthy_attempts} denemede de açılamadı/kalamadı{ipnat_note}. "
-            f"Sistemi yormamak için otomatik Hotspot denemeleri duraklatıldı; {retry_note}"
-        )
+        # ipnat paylaşım durduğunda geçici olarak 31 döndürebilir ve sonra kendiliğinden yüklenebilir.
+        if ipnat_st and ipnat_st[0] == SERVICE_STOPPED and ipnat_st[1] != 0:
+            ipnat_note = f" (ipnat durmuş, son hata kodu {ipnat_st[1]})"
+        retry_note = (f"{self.HOTSPOT_CIRCUIT_RETRY // 60} dk sonra otomatik olarak bir tur daha denenecek "
+                      "(veya 'Restart Mobile Hotspot'a tıklayın).")
+        failure = reason or f"Hotspot {self._hotspot_unhealthy_attempts} denemede doğrulanamadı{ipnat_note}."
+        logging.error(f"{failure} Otomatik onarım duraklatıldı. {retry_note}")
         self._hotspot_failure_alerted = True
+        self._hotspot_dead_checks = 0
         self._alert(
             "Hotspot onarılamadı",
-            "Bilgisayarı yeniden başlatmanız gerekiyor (ipnat sürücüsü çöktü)." if self._hotspot_circuit_needs_reboot
-            else f"Otomatik onarım {self.HOTSPOT_CIRCUIT_RETRY // 60} dk duraklatıldı. Telefonlar internetsiz olabilir.",
+            reason or f"Otomatik onarım {self.HOTSPOT_CIRCUIT_RETRY // 60} dk duraklatıldı. Telefonlar internetsiz olabilir.",
         )
 
     def _mark_hotspot_healthy(self, reason="OK"):
@@ -1381,10 +1432,10 @@ class NetworkWorker:
             # aksi halde paylaşım hatası hiçbir zaman 2. basamağa (servis yenileme) ilerleyemez.
             return
         if self._hotspot_last_state != "On":
-            logging.info(f"Mobil Etkin Nokta (Hotspot) aktif ve internet paylaşımı sağlıklı (Gateway: {self._hotspot_virtual_ip}).")
+            logging.info(f"Mobil Etkin Nokta (Hotspot) aktif (Gateway: {self._hotspot_virtual_ip}).")
         if self._hotspot_failure_alerted:
             self._hotspot_failure_alerted = False
-            self._alert("Hotspot düzeldi", "İnternet paylaşımı tekrar çalışıyor.")
+            self._alert("Hotspot düzeldi", "Yerel paylaşım kontrolleri geçti.")
         self._hotspot_last_state            = "On"
         self._hotspot_wait_reason           = None
         self._hotspot_unhealthy_attempts    = 0
@@ -1394,47 +1445,79 @@ class NetworkWorker:
         if time.time() - self._hotspot_last_restart_ok > 180:
             self._hotspot_restart_streak = 0
 
+    def _repair_stale_hotspot_share(self):
+        """True ise bu turda normal yeniden başlatma/servis onarımı yapılmaz."""
+        if (not self.is_active or self.status != Status.ACTIVE or self._reset_lock.locked()
+                or not self.config.data.get("auto_hotspot_manage", True)):
+            return True
+        adapter = self.config.data["adapter_name"]
+        upstream = next((a for a in enumerate_adapters() or []
+                         if a["name"].lower() == adapter.lower() and a["oper_status"] == 1
+                         and a["if_type"] == IF_TYPE_ETHERNET_CSMACD and a["ipv4"]), None)
+        if not upstream:
+            return True
+
+        self._set_grace("ICS kontrolü")
+        try:
+            result = run_network_recovery(upstream, hotspot=True)
+            tokens = result.stdout.split()
+            if result.returncode == 0 and tokens == ["NONE"]:
+                return False
+            if result.returncode == 0 and tokens == ["WAIT"]:
+                self._log_throttled("ics_busy", logging.WARNING,
+                                    "Hotspot kullanımda veya durum değişti. ICS temizliği ertelendi.", every=60)
+                self._hotspot_last_check = time.time()
+                if self._hotspot_dead_checks >= 6:
+                    self._hotspot_backoff_until = time.time() + self.HOTSPOT_WAIT_BACKOFF
+                return True
+            if "STOPPING" in tokens:
+                logging.warning(f"Eski Wi-Fi Direct paylaşım kaydı için onarım sonucu: {_one_line(result.stdout)}")
+            if result.returncode == 0 and "CLEARED" in tokens and "ON" in tokens:
+                self._hotspot_unhealthy_attempts += 1
+                self._hotspot_last_state = "On"
+                self._hotspot_dns_verified = False
+                self._hotspot_sharing_failures = 0
+                self._hotspot_dead_checks = 0
+                self._hotspot_last_check = time.time()
+                self._set_grace("ICS onarıldı")
+                logging.info("Eski ICS ataması kaldırıldı. DHCP ve DNS yeniden doğrulanacak.")
+                return True
+            recover_start = "STOPPING" in tokens and "ON" not in tokens
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            logging.error(f"ICS denetimi tamamlanamadı: {type(exc).__name__}")
+            recover_start = isinstance(exc, subprocess.TimeoutExpired)
+
+        if recover_start:
+            # PowerShell zaman aşımı, finally içindeki açma girişimini yarıda kesebilir.
+            try:
+                self._start_or_restart_hotspot_ps(force_restart=False)
+            except (OSError, subprocess.TimeoutExpired):
+                logging.error("Hotspot tekrar açılamadı.")
+        self._trip_hotspot_circuit("ICS ataması güvenle onarılamadı. Paylaşım ayarlarını kontrol edin.")
+        return True
+
     def _recover_hotspot_services(self):
-        """icssvc ve SharedAccess (ICS/IPNAT) kilitlendiğinde her iki servisi de temiz şekilde yeniden başlatır."""
+        """Önce paylaşım oturumunu kapat. Servis süreçlerini zorla sonlandırma."""
+        if not self._stop_hotspot_ps():
+            logging.warning("Hotspot'un kapandığı doğrulanamadı. Servislere dokunulmadı.")
+            return
         logging.warning("Hotspot servisleri (icssvc / SharedAccess) yeniden başlatılıyor...")
-        # 1) Önce icssvc'yi durdur (kilitlendiyse zorla sonlandır; icssvc kendi svchost'unda izole çalışır)
-        st_ics = get_service_status("icssvc")
-        if st_ics is None or st_ics[0] != SERVICE_STOPPED:
-            try:
-                run_cmd(["net", "stop", "icssvc", "/y"], timeout=15, label="net-stop-icssvc")
-            except Exception:
-                try:
-                    run_cmd(["taskkill", "/F", "/FI", "SERVICES eq icssvc"], timeout=8, label="kill-hung-icssvc")
-                except Exception:
-                    pass
-
-        # 2) Ardından SharedAccess (ICS / ipnathlp / ipnat) servisini durdur
-        st_sa = get_service_status("SharedAccess")
-        if st_sa is None or st_sa[0] != SERVICE_STOPPED:
-            try:
-                run_cmd(["net", "stop", "SharedAccess", "/y"], timeout=15, label="net-stop-SharedAccess")
-            except Exception:
-                pass
-
-        # Servislerin tamamen durmasını ve ipnat'ın boşalmasını bekle
-        for _ in range(10):
-            s1 = get_service_status("icssvc")
-            s2 = get_service_status("SharedAccess")
-            if (s1 is None or s1[0] == SERVICE_STOPPED) and (s2 is None or s2[0] == SERVICE_STOPPED):
-                break
-            time.sleep(0.5)
-        time.sleep(2.0)
-
-        # 3) Yalnızca gerçekten STOPPED durumundaysa başlat (zaten RUNNING / START_PENDING ise kod=2 hatası basma)
-        for svc in ("SharedAccess", "icssvc"):
-            st = get_service_status(svc)
-            if st is not None and st[0] == SERVICE_STOPPED:
-                try:
-                    run_cmd(["net", "start", svc], timeout=15, label=f"net-start-{svc}")
-                except Exception:
-                    pass
-                time.sleep(1.0)
-        time.sleep(1.0)
+        try:
+            for svc in ("icssvc", "SharedAccess"):
+                if is_service_running(svc):
+                    result = run_cmd(["net", "stop", svc], timeout=15, label=f"net-stop-{svc}")
+                    if result.returncode != 0:
+                        break
+        except (OSError, subprocess.TimeoutExpired):
+            logging.warning("Servis durdurma işlemi tamamlanamadı.")
+        finally:
+            for svc in ("SharedAccess", "icssvc"):
+                st = get_service_status(svc)
+                if st and st[0] == SERVICE_STOPPED:
+                    try:
+                        run_cmd(["net", "start", svc], timeout=15, label=f"net-start-{svc}")
+                    except (OSError, subprocess.TimeoutExpired):
+                        logging.warning(f"{svc} başlatılamadı.")
 
     def _start_or_restart_hotspot_ps(self, force_restart=False):
         """
@@ -1457,14 +1540,16 @@ class NetworkWorker:
             "$asTask = $asTaskMethod.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]); "
             "$state = $tm.TetheringOperationalState.ToString(); "
             "if ($state -eq 'InTransition') { Write-Output 'IN_TRANSITION'; exit 0 }; "
+            "if ($state -eq 'On' -and -not $forceRestart) { Write-Output 'ALREADY_ON'; exit 0 }; "
             "if ($state -eq 'On') { "
             "    $stopOp = $tm.StopTetheringAsync(); "
             "    $stopTask = $asTask.Invoke($null, @($stopOp)); "
-            "    [void]$stopTask.Wait(15000); "
+            "    if (-not $stopTask.Wait(15000) -or $stopTask.Result.Status.ToString() -ne 'Success') { throw 'Stop_failed' }; "
             "    for ($w = 0; $w -lt 20; $w++) { "
             "        if ($tm.TetheringOperationalState.ToString() -eq 'Off') { break }; "
             "        Start-Sleep -Milliseconds 500; "
             "    }; "
+            "    if ($tm.TetheringOperationalState.ToString() -ne 'Off') { Write-Output 'IN_TRANSITION'; exit 0 }; "
             "    Start-Sleep -Milliseconds 3000; "
             "}; "
             "$op = $tm.StartTetheringAsync(); "
@@ -1506,26 +1591,32 @@ class NetworkWorker:
         return min(base * (2 ** max(0, n - 1)), self.HOTSPOT_MAX_BACKOFF)
 
     def _stop_hotspot_ps(self):
-        """Wi-Fi kartını kapatmadan önce Hotspot'u düzgünce durdurur (sürücü kilitlenmesini önlemek için)."""
+        """Hotspot'un kapalı olduğunu Windows doğrularsa True döner."""
         ps_script = (
             "$ErrorActionPreference = 'Stop'; "
             "$cp = [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime]::GetInternetConnectionProfile(); "
-            "if (-not $cp) { exit 0 }; "
+            "if (-not $cp) { exit 1 }; "
             "$tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType = WindowsRuntime]::CreateFromConnectionProfile($cp); "
-            "if (-not $tm -or $tm.TetheringOperationalState.ToString() -ne 'On') { exit 0 }; "
+            "if (-not $tm) { exit 1 }; "
+            "if ($tm.TetheringOperationalState.ToString() -eq 'Off') { exit 0 }; "
+            "if ($tm.TetheringOperationalState.ToString() -ne 'On') { exit 1 }; "
             "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
             "$ext = [System.WindowsRuntimeSystemExtensions]; "
             "$m = ($ext.GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
             "$m = $m.MakeGenericMethod([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]); "
             "$t = $m.Invoke($null, @($tm.StopTetheringAsync())); "
-            "[void]$t.Wait(15000); Start-Sleep -Milliseconds 1500"
+            "if (-not $t.Wait(15000) -or $t.Result.Status.ToString() -ne 'Success') { exit 1 }; "
+            "Start-Sleep -Milliseconds 1500; "
+            "if ($tm.TetheringOperationalState.ToString() -ne 'Off') { exit 1 }"
         )
         try:
-            run_cmd(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive",
-                     "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                     "-Command", ps_script], timeout=25, label="ps-hotspot-stop")
+            result = run_cmd(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive",
+                              "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                              "-Command", ps_script], timeout=25, label="ps-hotspot-stop")
+            return result.returncode == 0
         except Exception as e:
-            logging.warning(f"Wi-Fi reset öncesi Hotspot durdurulamadı (devam ediliyor): {e}")
+            logging.warning(f"Hotspot durdurulamadı: {e}")
+            return False
 
     def _maintain_wifi_independent(self, adapters=None):
         """
@@ -1570,8 +1661,7 @@ class NetworkWorker:
 
         # Devre kesici açıksa (Windows ICS/IPNAT kilitli), Hotspot denemelerini duraklat ama Wi-Fi modüllerini sürdür
         if not force and self._hotspot_circuit_open:
-            if (not self._hotspot_circuit_needs_reboot
-                    and time.time() - self._hotspot_circuit_opened_at >= self.HOTSPOT_CIRCUIT_RETRY):
+            if time.time() - self._hotspot_circuit_opened_at >= self.HOTSPOT_CIRCUIT_RETRY:
                 logging.info("Hotspot devre kesici bekleme süresi doldu -> otomatik onarım bir tur daha denenecek.")
                 self.reset_hotspot_circuit()
             else:
@@ -1606,7 +1696,8 @@ class NetworkWorker:
 
         interval = (
             self.HOTSPOT_ON_INTERVAL
-            if (self._hotspot_last_state == "On" and not self._hotspot_needs_restart)
+            if (self._hotspot_last_state == "On" and self._hotspot_dns_verified
+                and not self._hotspot_sharing_failures and not self._hotspot_needs_restart)
             else self.HOTSPOT_OFF_INTERVAL
         )
         if not force and not self._hotspot_needs_restart and (now - self._hotspot_last_check < interval):
@@ -1660,6 +1751,9 @@ class NetworkWorker:
                     return
 
                 if health_restart:
+                    if (self._hotspot_dead_checks >= self.HOTSPOT_SHARING_FAIL_LIMIT
+                            and self._repair_stale_hotspot_share()):
+                        return
                     needs_restart  = True
                     restart_reason = reason
                 elif self._hotspot_last_state == "On":
@@ -1729,14 +1823,18 @@ class NetworkWorker:
                 return
             self._hotspot_wait_reason = None
 
-            if "STARTED" in tokens or "RESTARTED" in tokens:
+            if "ALREADY_ON" in tokens:
+                # Sanal adaptör henüz görünmemiş olabilir. Çalışan hotspot'u kesmeden doğrula.
+                self._hotspot_last_state = "On"
+                self._hotspot_dns_verified = False
+                self._hotspot_last_check = time.time()
+                logging.info("Windows hotspot'u açık bildiriyor. DHCP ve DNS kontrol edilecek.")
+            elif "STARTED" in tokens or "RESTARTED" in tokens:
                 self._hotspot_needs_restart    = None
                 self._hotspot_sharing_failures = 0
+                self._hotspot_dead_checks      = 0
                 self._hotspot_dns_verified     = False
-                if "STARTED" in tokens and not needs_restart:
-                    logging.info("Mobil Etkin Nokta (Hotspot) kapalıydı -> başarıyla başlatıldı.")
-                else:
-                    logging.info("Mobil Etkin Nokta (Hotspot) ve ICS internet paylaşım köprüsü başarıyla yeniden başlatıldı.")
+                logging.info("Mobil Etkin Nokta açıldı. DHCP ve DNS kontrol edilecek.")
                 self._hotspot_last_state = "On"
                 nowt = time.time()
                 self._hotspot_last_check = nowt
@@ -1800,6 +1898,31 @@ class NetworkWorker:
         finally:
             self._hotspot_lock.release()
 
+    def _try_ethernet_renew(self, nic):
+        """Kira sorunu varsa yalnızca izlenen kartta yenile. Gerçek erişimi ayrıca denetle."""
+        try:
+            result = run_network_recovery(nic, hotspot=False)
+            if result.returncode == 0 and result.stdout.strip() == "SKIP":
+                up, ip = self.get_adapter_info(nic["name"])
+                return bool(up and ip and ip not in nic["ipv4"] and self._raw_check(bind_ip=ip))
+            tokens = result.stdout.split()
+            reason = ("DHCP reddi" if "1002" in tokens else
+                      "DHCP yenileme hatası" if "1003" in tokens else "IP veya ağ geçidi eksik")
+            if "RENEW" in tokens:
+                logging.warning(f"{reason}. '{nic['name']}' için DHCP yenileme denendi.")
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            logging.warning(f"DHCP yenileme tamamlanamadı: {type(exc).__name__}")
+        # Windows komut başarısız olsa bile kendi DHCP denemesini tamamlamış olabilir.
+        for attempt in range(4):
+            if attempt and self._stop_event.wait(2):
+                return False
+            up, ip = self.get_adapter_info(nic["name"])
+            if not up:
+                return False
+            if ip:
+                return self._raw_check(bind_ip=ip)
+        return False
+
     def reset_adapter_logic(self, is_manual=False):
         if not self._reset_lock.acquire(blocking=False):
             logging.info("Reset isteği atlandı: zaten bir reset işlemi yürütülüyor.")
@@ -1813,6 +1936,7 @@ class NetworkWorker:
         adapter = self.config.data["adapter_name"]
         trigger = "Manuel" if is_manual else "Otomatik"
         restored = False
+        reset_attempted = False
 
         try:
             if not is_manual:
@@ -1823,10 +1947,10 @@ class NetworkWorker:
                     self.status = Status.NO_CABLE
                     return
 
-                eth_if_index = next(
-                    (d.get("if_index") for d in (ads_pre or []) if d["name"].lower() == adapter.lower()),
-                    None,
-                )
+                nic = next((d for d in (ads_pre or []) if d["name"].lower() == adapter.lower()), None)
+                if not nic or self._hotspot_lock.locked():
+                    return
+                eth_if_index = nic["if_index"]
                 rx1 = get_adapter_rx_stats(eth_if_index)
                 time.sleep(1.5)
                 rx2 = get_adapter_rx_stats(eth_if_index)
@@ -1854,24 +1978,41 @@ class NetworkWorker:
                     self.status                = Status.ACTIVE
                     return
 
+                self.status = Status.RESETTING
+                if self._try_ethernet_renew(nic):
+                    logging.info("Ethernet erişimi geri geldi. Fiziksel adaptör sıfırlanmadı.")
+                    self.status = Status.ACTIVE
+                    self._hotspot_last_check = 0.0
+                    return
+                # Kira yenilenirken adaptör, kablo veya kullanıcı tercihi değişmiş olabilir.
+                if (not self.running or not self.is_active or
+                        not self.config.data.get("auto_ethernet_repair", True) or
+                        self.config.data["adapter_name"] != adapter):
+                    return
+                current = next((d for d in enumerate_adapters() or [] if d["name"] == nic["name"]), None)
+                if not current or current["oper_status"] != 1 or current["guid"] != nic["guid"]:
+                    self.status = Status.NO_CABLE
+                    return
+
             self.status = Status.RESETTING
+            reset_attempted = True
             logging.warning(f"Bağlantı kesildi. '{adapter}' adaptörü resetleniyor ({trigger})...")
 
             try:
                 self._mid_adapter_toggle.set()
                 try:
-                    run_cmd(["netsh", "interface", "set", "interface", adapter, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-disable")
+                    run_cmd(["netsh", "interface", "set", "interface", adapter, "disable"], timeout=self.NETSH_TIMEOUT, label="netsh-disable").check_returncode()
                     time.sleep(2)
-                    run_cmd(["netsh", "interface", "set", "interface", adapter, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-enable")
+                    run_cmd(["netsh", "interface", "set", "interface", adapter, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-enable").check_returncode()
                 finally:
                     self._mid_adapter_toggle.clear()
             except Exception as e:
                 logging.error(f"Adaptör reset komutu başarısız oldu: {e}")
                 # Güvenlik: Kartın devre dışı kalmasını önlemek için kurtarma amaçlı tekrar enable dene
                 try:
-                    run_cmd(["netsh", "interface", "set", "interface", adapter, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-enable-recovery")
-                except Exception:
-                    pass
+                    run_cmd(["netsh", "interface", "set", "interface", adapter, "enable"], timeout=self.NETSH_TIMEOUT, label="netsh-enable-recovery").check_returncode()
+                except Exception as retry_error:
+                    logging.error(f"Ethernet yeniden etkinleştirilemedi: {retry_error}")
                 self.status = Status.PASSIVE
                 return
 
@@ -1893,7 +2034,7 @@ class NetworkWorker:
                 self.status = Status.PASSIVE
         finally:
             try:
-                if not is_manual:
+                if not is_manual and reset_attempted:
                     self._reset_streak += 1
                     delay = self.RESET_BACKOFF[min(self._reset_streak, len(self.RESET_BACKOFF) - 1)]
                     self._next_reset_allowed = time.time() + delay

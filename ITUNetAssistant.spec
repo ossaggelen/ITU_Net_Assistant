@@ -31,7 +31,7 @@ a = Analysis(
         (os.path.join(sys.prefix, "DLLs", name), ".")
         for name in ("_tkinter.pyd", "tcl86t.dll", "tk86t.dll")
     ],
-    datas=[('icon.png', '.'), ('icon.ico', '.')]
+    datas=[('icon.png', '.'), ('icon.ico', '.'), ('network_recovery.ps1', '.')]
           + collect_data_files('customtkinter')
           + collect_tree(python_tkinter, "tkinter", python_only=True)
           + collect_tree(os.path.join(tcl_root, "tcl8.6"), "_tcl_data")
